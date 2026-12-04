@@ -112,26 +112,63 @@ class AuditLog:
         return {"ok": messages == ["ok"], "messages": messages}
 
     def recovery_state(self) -> dict[str, Any]:
-        """Report persisted exposure and the last durable account snapshot."""
+        """Report exposure, orphaned entry fills, and non-restored account state."""
         with self._lock:
             position_rows = self._conn.execute(
-                "SELECT position_id, symbol, side, size, entry, stop, take_profit, opened_at "
-                "FROM positions WHERE status='open' ORDER BY opened_at"
+                "SELECT position_id, symbol, side, size, entry, stop, take_profit, "
+                "opened_at, status FROM positions ORDER BY opened_at"
             ).fetchall()
-            order_rows = self._conn.execute(
+            open_orders = self._conn.execute(
                 "SELECT client_id, symbol, side, type, status, filled, qty, updated_at "
                 "FROM orders WHERE status IN ('NEW','OPEN','PARTIALLY_FILLED') "
                 "ORDER BY updated_at"
             ).fetchall()
+            entry_orders = self._conn.execute(
+                "SELECT client_id, symbol, status, filled, meta FROM orders "
+                "WHERE CAST(COALESCE(filled, 0) AS REAL) > 0 ORDER BY ts"
+            ).fetchall()
+            fill_count = int(self._conn.execute("SELECT COUNT(*) FROM fills").fetchone()[0])
             equity_row = self._conn.execute(
                 "SELECT ts, equity, balance, unrealized, realized, drawdown "
                 "FROM equity ORDER BY id DESC LIMIT 1"
             ).fetchone()
+
+        positions = [dict(row) for row in position_rows]
+        known_positions = {str(row["position_id"]) for row in positions}
+        orphaned_entries: list[dict[str, Any]] = []
+        for row in entry_orders:
+            try:
+                meta = json.loads(row["meta"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                meta = {}
+            if not isinstance(meta, dict) or meta.get("kind") != "entry":
+                continue
+            position_id = meta.get("position_id")
+            if not position_id or str(position_id) not in known_positions:
+                orphaned_entries.append({
+                    "client_id": row["client_id"],
+                    "symbol": row["symbol"],
+                    "status": row["status"],
+                    "filled": row["filled"],
+                })
+
+        open_positions = [row for row in positions if row.get("status") == "open"]
+        # RiskManager and PaperBroker account balances are not yet fully
+        # rehydrated from the ledger. Never resume from initial equity over
+        # a database that already contains fills or position history.
+        account_rebuild_required = bool(fill_count or positions)
+        recovery_required = bool(
+            open_positions or orphaned_entries or account_rebuild_required
+        )
         return {
-            "open_positions": [dict(row) for row in position_rows],
-            "open_orders": [dict(row) for row in order_rows],
+            "open_positions": open_positions,
+            "position_history_count": len(positions),
+            "open_orders": [dict(row) for row in open_orders],
+            "orphaned_entry_orders": orphaned_entries,
+            "fill_count": fill_count,
+            "account_rebuild_required": account_rebuild_required,
             "last_equity": dict(equity_row) if equity_row else None,
-            "recovery_required": bool(position_rows),
+            "recovery_required": recovery_required,
         }
 
     def _migrate(self) -> None:
