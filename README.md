@@ -78,7 +78,7 @@ aegis1/
 ├── security.py          # rantai hash audit, rate limit, pemindai rahasia
 ├── voice.py             # narasi briefing + TTS opsional
 ├── intelligence.py      # MTF, divergensi RSI, pola candle, squeeze (tanpa look-ahead)
-├── live.py              # adapter eksekusi nyata Binance (default mati, pagar berlapis)
+├── live.py              # stub kompatibilitas: LIVE selalu ditolak tanpa koneksi exchange
 ├── logger.py            # audit log SQLite + JSONL, alert lokal
 ├── dashboard.py         # backend FastAPI: state, history, aksi dua langkah, WebSocket
 ├── main.py              # loop utama, manajemen posisi, exception handling, graceful shutdown
@@ -450,10 +450,11 @@ Semua angka ini terlihat di dashboard: baris **Pengali risiko (adaptif)** dan
 
 ## 9e. Integrasi LIVE (restricted selama pengembangan)
 
-Repository mempertahankan adapter LIVE sebagai bagian dari riwayat arsitektur,
-tetapi jalur ini **tidak termasuk dalam lingkungan yang divalidasi** pada
-pengembangan AEGIS-ONE V2. Kode yang tersedia tidak boleh dianggap siap
-produksi hanya karena modulnya ada.
+Repository menyimpan `live.py` hanya sebagai stub kompatibilitas. Implementasi
+adapter lama telah dikarantina: konstruktor selalu menolak sebelum membaca
+kredensial, membuat klien exchange, atau melakukan request jaringan. `build_broker()`
+juga menolak LIVE secara langsung. Tidak ada konfigurasi, frasa persetujuan,
+allowlist, atau flag dry-run yang dapat membuka jalur eksekusi nyata.
 
 Selama pengembangan:
 - gunakan PAPER dan data publik/offline untuk pengujian;
@@ -554,9 +555,9 @@ simpan token di environment/secret manager, bukan di kode.
 pada Python 3.11 dan 3.12. Lihat hasil CI yang ditautkan pada Pull Request
 pengembangan. Status ini tidak membuktikan kesiapan produksi atau validasi LIVE.
 
-**Integrasi LIVE:** kode adapter lama tetap berada di repository untuk menjaga
-riwayat dan kompatibilitas arsitektur, tetapi statusnya restricted / not validated.
-Tidak ada aktivasi, koneksi akun, atau transaksi nyata dalam workflow ini.
+**Integrasi LIVE:** dinonaktifkan di level kode. `execution.build_broker()` dan
+konstruktor legacy `live.LiveBroker` sama-sama fail-closed. Pengujian memastikan
+bahkan kredensial dummy dan objek exchange tiruan tidak memicu koneksi atau order.
 
 **Batasan lain:** kanal alert eksternal belum tersedia; berita dan on-chain masih
 bergantung pada provider/data yang diberikan. Jika sumber tidak tersedia, hasil
