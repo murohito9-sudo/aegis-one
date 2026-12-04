@@ -43,6 +43,19 @@ class KillSwitchSecurityTests(unittest.TestCase):
             self.assertFalse(feed.snapshot_called)
             self.assertEqual(engine.tick_count, 0)
 
+    def test_flag_created_during_runtime_blocks_feed_before_snapshot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            flag = root / "KILL_SWITCH"
+            feed = FeedSpy()
+            engine = self.make_engine(root, flag, feed=feed)
+            self.assertEqual(engine.mode, Mode.PAPER)
+            flag.write_text("external stop\\n", encoding="utf-8")
+            asyncio.run(engine._tick())
+            self.assertEqual(engine.mode, Mode.KILL)
+            self.assertFalse(feed.snapshot_called)
+            self.assertEqual(engine.tick_count, 0)
+
     def test_kill_flag_is_persisted_before_cleanup(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
