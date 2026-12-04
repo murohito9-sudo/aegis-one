@@ -170,7 +170,7 @@ def create_app(engine: Any, hub: Hub) -> FastAPI:
     csrf_tokens: dict[str, dict[str, Any]] = {}
     pending: dict[str, dict[str, Any]] = {}
     limiter = RateLimiter(capacity=240, window_s=60.0)
-    auth_limiter = RateLimiter(capacity=10, window_s=60.0)
+    auth_failure_limiter = RateLimiter(capacity=10, window_s=60.0)
     ws_limiter = RateLimiter(capacity=30, window_s=60.0)
     dashboard_password = os.environ.get(AUTH_PASSWORD_ENV, "")
     if dashboard_password and len(dashboard_password) < MIN_AUTH_PASSWORD_LENGTH:
@@ -182,16 +182,21 @@ def create_app(engine: Any, hub: Hub) -> FastAPI:
     def authorize_peer(peer: str, scheme: str, authorization: str) -> tuple[bool, int, str]:
         """Enforce loopback-only access or password + HTTPS for remote peers."""
         local = _is_loopback(peer)
+        peer_key = peer or "unknown"
         if not dashboard_password:
             if local:
                 return True, 200, ""
+            if not auth_failure_limiter.allow(peer_key):
+                return False, 429, "terlalu banyak percobaan akses"
             return False, 403, "akses dashboard non-lokal ditolak; gunakan loopback atau konfigurasi password dan HTTPS"
 
         if not local and scheme.lower() != "https":
+            if not auth_failure_limiter.allow(peer_key):
+                return False, 429, "terlalu banyak percobaan akses"
             return False, 403, "akses non-lokal memerlukan HTTPS"
-        if not auth_limiter.allow(peer or "unknown"):
-            return False, 429, "terlalu banyak percobaan autentikasi"
         if not _basic_auth_matches(authorization, dashboard_password):
+            if not auth_failure_limiter.allow(peer_key):
+                return False, 429, "terlalu banyak percobaan autentikasi"
             return False, 401, "autentikasi operator diperlukan"
         return True, 200, ""
 
