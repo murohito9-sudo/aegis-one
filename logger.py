@@ -93,7 +93,7 @@ class AuditLog:
             self._conn.executescript(SCHEMA)
             self._migrate()
             self._conn.commit()
-        except (sqlite3.DatabaseError, OSError) as exc:
+        except (sqlite3.DatabaseError, OSError, AuditStoreCorrupt) as exc:
             connection = getattr(self, "_conn", None)
             if connection is not None:
                 with contextlib.suppress(Exception):
