@@ -50,7 +50,7 @@ from analytics import build_report, to_csv, to_markdown
 from brain import BriefingInput, compose as compose_briefing
 from jarvis_core import ProviderStatus, compose as compose_jarvis_intelligence
 from evaluation import EvaluationEngine
-from monitor import Scheduler, backup, check_health, write_heartbeat
+from monitor import FeedMonitor, Scheduler, backup, check_health, write_heartbeat
 from portfolio import Holding, Portfolio
 from indicators import add_indicators
 from logger import Alerts, AuditLog
@@ -83,8 +83,33 @@ class Engine:
         self.feed: Feed = feed or build_feed(settings)
         self.gate = DataQualityGate(settings)
         self.hub = Hub()
+        self.feed_monitor = FeedMonitor(
+            max_failures=MAX_CONSECUTIVE_ERRORS,
+            stale_after_s=max(120.0, settings.loop_interval_s * 6),
+        )
+        self.recovery_state = self.audit.recovery_state()
+        self.recovery_state["cancelled_stale_orders"] = int(
+            getattr(self.broker, "recovered_open_orders", 0)
+        )
+        self.recovery_state["partial_orders"] = int(
+            getattr(self.broker, "recovered_partial_orders", 0)
+        )
+        self.recovery_required = bool(
+            self.recovery_state["open_positions"]
+            or self.recovery_state["partial_orders"]
+        )
+        if self.recovery_required:
+            self.audit.log_event(
+                "critical", "paper_recovery_required",
+                "state PAPER dari proses sebelumnya belum dapat direkonstruksi otomatis; entry dikunci dalam SAFE",
+                self.recovery_state,
+            )
 
-        self.mode: Mode = Mode.KILL if self._kill_switch_active() else Mode.PAPER
+        self.mode: Mode = (
+            Mode.KILL if self._kill_switch_active()
+            else Mode.SAFE if self.recovery_required
+            else Mode.PAPER
+        )
         if self.mode == Mode.KILL:
             self.audit.log_event(
                 "critical", "kill_switch_restored",
@@ -259,7 +284,13 @@ class Engine:
             heartbeat_path=self.heartbeat_path,
             max_tick_age_s=max(120.0, self.settings.loop_interval_s * 6),
         )
-        return report.as_dict()
+        result = report.as_dict()
+        result["feed"] = self.feed_monitor.as_dict()
+        result["recovery"] = {
+            **self.recovery_state,
+            "required": self.recovery_required,
+        }
+        return result
 
     def _evaluation(self) -> EvaluationEngine:
         engine = EvaluationEngine()
@@ -589,6 +620,15 @@ class Engine:
             return {"mode": self.mode.value}
 
         if action == "resume":
+            if self.recovery_required:
+                self.audit.log_action(
+                    "resume", "operator", "refused",
+                    "recovery state masih memuat posisi atau partial fill yang belum direkonstruksi",
+                )
+                raise RuntimeError(
+                    "PAPER tetap SAFE: ada exposure/partial fill dari proses sebelumnya. "
+                    "Periksa dan rekonsiliasi audit database serta backup sebelum melanjutkan."
+                )
             if self.mode == Mode.KILL:
                 self.audit.log_action("resume", "operator", "refused", "kill-switch aktif")
                 raise RuntimeError(
@@ -674,7 +714,12 @@ class Engine:
             self.set_mode(Mode.KILL, "file kill-switch ditemukan atau tidak dapat diperiksa")
             return
 
-        snap = self.feed.snapshot(bars=max(self.settings.strategy.min_bars + 40, 400))
+        try:
+            snap = self.feed.snapshot(bars=max(self.settings.strategy.min_bars + 40, 400))
+        except Exception as exc:
+            self.feed_monitor.record_failure(exc)
+            raise
+        self.feed_monitor.record_success(snap.source)
         self.risk.roll_day_if_needed(self._clock(snap))
         self.last_snapshot = snap
         self.last_tick_ts = time.time()
