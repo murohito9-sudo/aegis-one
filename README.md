@@ -6,8 +6,7 @@ V2 hardening pada branch `aegis-one-v3-v2based`; belum digabung ke `main`.
 
 Jalur yang divalidasi dalam pengembangan ini adalah **PAPER / simulasi**
 dengan model biaya eksplisit — fee maker/taker, slippage, dan spread. Repository
-juga memuat kode adapter LIVE warisan, tetapi keberadaannya bukan bukti kesiapan
-produksi. Adapter tersebut tidak digunakan atau diuji dalam workflow ini; LIVE
+menyimpan stub kompatibilitas LIVE yang selalu menolak eksekusi sebelum koneksi exchange. Adapter tersebut tidak digunakan atau diuji dalam workflow ini; LIVE
 tetap restricted selama pengembangan.
 
 > Isi berkas ini bukan nasihat investasi. Tidak ada janji profit di mana pun.
@@ -66,7 +65,7 @@ aegis1/
 ├── indicators.py        # EMA, RSI Wilder, MACD, ATR, ROC, relative volume, swing, S/R, BOS
 ├── strategy.py          # regime detection, skor konfluensi, sinyal + alasan & veto
 ├── risk.py              # position sizing, SL/TP, trailing, partial TP, batas harian, drawdown
-├── execution.py         # PaperBroker (fee, slippage, timeout, dedupe) + adapter live yang menolak
+├── execution.py         # PaperBroker (fee, slippage, timeout, dedupe) + factory PAPER-only
 ├── analytics.py         # metrik kinerja, daftar P&L per trade, ekspor CSV/MD
 ├── brain.py             # AI Core: briefing & keputusan berbasis aturan (tanpa LLM)
 ├── microstructure.py    # order book, depth, imbalance, trade flow
