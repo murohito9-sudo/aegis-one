@@ -106,6 +106,28 @@ class DashboardSecurityTests(unittest.TestCase):
         )
         self.assertEqual(denied.status_code, 403)
 
+
+    def test_successful_authenticated_requests_are_not_login_throttled(self):
+        with patch.dict(os.environ, {"AEGIS_DASHBOARD_PASSWORD": PASSWORD}, clear=False):
+            app, _ = self.make_app()
+        client = TestClient(app, client=("127.0.0.1", 51008))
+        csrf = self.csrf_from(client.get("/", auth=("aegis", PASSWORD)))
+        for _ in range(15):
+            response = client.get(
+                "/api/live/status",
+                auth=("aegis", PASSWORD),
+                headers={"X-AEGIS-CSRF": csrf},
+            )
+            self.assertEqual(response.status_code, 200)
+
+    def test_repeated_failed_logins_are_rate_limited(self):
+        with patch.dict(os.environ, {"AEGIS_DASHBOARD_PASSWORD": PASSWORD}, clear=False):
+            app, _ = self.make_app()
+        client = TestClient(app, client=("127.0.0.1", 51009))
+        for _ in range(10):
+            self.assertEqual(client.get("/").status_code, 401)
+        self.assertEqual(client.get("/").status_code, 429)
+
     def test_security_headers_are_present(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("AEGIS_DASHBOARD_PASSWORD", None)
