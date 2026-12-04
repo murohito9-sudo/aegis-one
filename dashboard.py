@@ -92,62 +92,33 @@ LIVE_LOCK_REASON = (
 
 
 def _live_status_snapshot(engine: Any) -> dict[str, Any]:
-    """Status adapter yang aman untuk UI: tidak pernah menyertakan kredensial/error mentah.
+    """Status statis yang tidak pernah mengklaim adapter LIVE sedang aktif.
 
-    LIVE tetap dikunci di V3. Endpoint ini hanya observabilitas dan tidak
-    menyediakan kemampuan membuat, membatalkan, atau mengubah order.
+    Build ini PAPER-only. Nilai dari objek broker/config tidak dipercaya untuk
+    menyatakan koneksi LIVE, jumlah order nyata, allowlist, atau izin eksekusi.
     """
     settings = getattr(engine, "settings", None)
-    live_config = getattr(settings, "live", None)
-    broker = getattr(engine, "broker", None)
-    broker_name = str(getattr(broker, "name", "unavailable"))
-    adapter_status = getattr(broker, "status", None)
     mode = getattr(engine, "mode", "UNKNOWN")
     mode = str(getattr(mode, "value", mode))
-
-    symbols = getattr(live_config, "symbols", ()) or ()
-    try:
-        safe_symbols = [str(symbol) for symbol in symbols if str(symbol).strip()]
-    except TypeError:
-        safe_symbols = []
-
-    raw_notional = getattr(live_config, "max_order_notional", None)
-    try:
-        max_order_notional = float(raw_notional) if raw_notional is not None else None
-        if max_order_notional is not None and (
-            max_order_notional != max_order_notional or abs(max_order_notional) == float("inf")
-        ):
-            max_order_notional = None
-    except (TypeError, ValueError, OverflowError):
-        max_order_notional = None
-
-    def count(name: str) -> int:
-        try:
-            return max(0, int(getattr(adapter_status, name, 0) or 0))
-        except (TypeError, ValueError, OverflowError):
-            return 0
-
-    adapter_present = broker_name.lower() == "live"
-    adapter_connected = bool(getattr(adapter_status, "connected", False)) if adapter_present else False
-    dry_run = bool(
-        getattr(adapter_status, "dry_run", getattr(live_config, "dry_run", True))
-    )
+    broker = getattr(engine, "broker", None)
+    broker_name = str(getattr(broker, "name", "unavailable")).lower()
+    adapter = "paper" if broker_name == "paper" else "disabled"
 
     return {
         "mode": mode,
         "exchange": str(getattr(settings, "exchange_id", "—")),
         "live_requested": bool(getattr(settings, "live_mode", False)),
-        "adapter": broker_name,
-        "adapter_present": adapter_present,
-        "adapter_connected": adapter_connected,
-        "dry_run": dry_run,
-        "orders_sent": count("orders_sent"),
-        "orders_rejected": count("orders_rejected"),
-        "last_reconcile_ts": float(getattr(adapter_status, "last_reconcile_ts", 0.0) or 0.0),
-        "reconciled_orders": count("reconciled_orders"),
-        "allowlisted_symbols": safe_symbols,
-        "market_orders_allowed": bool(getattr(live_config, "allow_market", False)),
-        "max_order_notional": max_order_notional,
+        "adapter": adapter,
+        "adapter_present": False,
+        "adapter_connected": False,
+        "dry_run": True,
+        "orders_sent": 0,
+        "orders_rejected": 0,
+        "last_reconcile_ts": 0.0,
+        "reconciled_orders": 0,
+        "allowlisted_symbols": [],
+        "market_orders_allowed": False,
+        "max_order_notional": None,
         "execution_state": "LOCKED",
         "execution_enabled": False,
         "read_only": True,
