@@ -23,7 +23,10 @@ Keamanan yang dipakai di sini:
 from __future__ import annotations
 
 import asyncio
+import base64
+import ipaddress
 import json
+import os
 import secrets
 import time
 from pathlib import Path
@@ -45,6 +48,35 @@ CONFIRM_PHRASES = {
 
 TOKEN_TTL_S = 120.0
 CSRF_TTL_S = 12 * 3600.0
+AUTH_USERNAME = "aegis"
+AUTH_PASSWORD_ENV = "AEGIS_DASHBOARD_PASSWORD"
+MIN_AUTH_PASSWORD_LENGTH = 20
+
+
+def _is_loopback(host: str | None) -> bool:
+    """Return True only for a literal loopback IP address."""
+    try:
+        return ipaddress.ip_address(host or "").is_loopback
+    except ValueError:
+        return False
+
+
+def _basic_auth_matches(header: str, password: str) -> bool:
+    """Validate a fixed operator username and an environment-supplied password."""
+    scheme, separator, token = header.partition(" ")
+    if not separator or scheme.lower() != "basic" or not token:
+        return False
+    try:
+        decoded = base64.b64decode(token, validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return False
+    username, separator, candidate = decoded.partition(":")
+    if not separator:
+        return False
+    return (
+        secrets.compare_digest(username, AUTH_USERNAME)
+        and secrets.compare_digest(candidate, password)
+    )
 
 
 class Hub:
@@ -135,31 +167,93 @@ def create_app(engine: Any, hub: Hub) -> FastAPI:
     """
 
     app = FastAPI(title="AEGIS-1 Trading Console", docs_url=None, redoc_url=None)
-    csrf_tokens: dict[str, float] = {}
+    csrf_tokens: dict[str, dict[str, Any]] = {}
     pending: dict[str, dict[str, Any]] = {}
     limiter = RateLimiter(capacity=240, window_s=60.0)
+    auth_limiter = RateLimiter(capacity=10, window_s=60.0)
+    ws_limiter = RateLimiter(capacity=30, window_s=60.0)
+    dashboard_password = os.environ.get(AUTH_PASSWORD_ENV, "")
+    if dashboard_password and len(dashboard_password) < MIN_AUTH_PASSWORD_LENGTH:
+        raise ValueError(
+            f"{AUTH_PASSWORD_ENV} harus minimal {MIN_AUTH_PASSWORD_LENGTH} karakter; "
+            "dashboard tidak dijalankan dengan password lemah."
+        )
+
+    def authorize_peer(peer: str, scheme: str, authorization: str) -> tuple[bool, int, str]:
+        """Enforce loopback-only access or password + HTTPS for remote peers."""
+        local = _is_loopback(peer)
+        if not dashboard_password:
+            if local:
+                return True, 200, ""
+            return False, 403, "akses dashboard non-lokal ditolak; gunakan loopback atau konfigurasi password dan HTTPS"
+
+        if not local and scheme.lower() != "https":
+            return False, 403, "akses non-lokal memerlukan HTTPS"
+        if not auth_limiter.allow(peer or "unknown"):
+            return False, 429, "terlalu banyak percobaan autentikasi"
+        if not _basic_auth_matches(authorization, dashboard_password):
+            return False, 401, "autentikasi operator diperlukan"
+        return True, 200, ""
+
+    def audit_security_event(event: str, peer: str, detail: str) -> None:
+        audit = getattr(engine, "audit", None)
+        logger = getattr(audit, "log_event", None)
+        if callable(logger):
+            try:
+                logger("warning", event, detail, {"client": peer})
+            except Exception:
+                pass
+
+    @app.middleware("http")
+    async def dashboard_security_middleware(request: Request, call_next):
+        peer = request.client.host if request.client else ""
+        allowed, status, detail = authorize_peer(
+            peer, request.url.scheme, request.headers.get("Authorization", "")
+        )
+        if allowed:
+            response = await call_next(request)
+        else:
+            audit_security_event("dashboard_access_denied", peer, detail)
+            headers = {"WWW-Authenticate": 'Basic realm="AEGIS-ONE Local Console", charset="UTF-8"'} if status == 401 else {}
+            response = JSONResponse({"detail": detail}, status_code=status, headers=headers)
+
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        if request.url.scheme == "https":
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+        return response
+
+    def issue_csrf(peer: str) -> str:
+        token = secrets.token_urlsafe(32)
+        csrf_tokens[token] = {"exp": time.time() + CSRF_TTL_S, "client": peer}
+        return token
 
     def check_csrf(request: Request) -> None:
-        """Validasi sesi dan batasi setiap endpoint API dengan satu kebijakan."""
+        """Validate a client-bound CSRF token and apply the shared API rate limit."""
         token = request.headers.get("X-AEGIS-CSRF", "")
+        peer = request.client.host if request.client else ""
         _purge(csrf_tokens)
-        if token not in csrf_tokens:
-            raise HTTPException(status_code=403, detail="token sesi tidak valid atau kedaluwarsa")
-        client = request.client.host if request.client else "?"
-        if not limiter.allow(client):
+        record = csrf_tokens.get(token)
+        if not isinstance(record, dict) or record.get("client") != peer:
+            raise HTTPException(status_code=403, detail="token sesi tidak valid, bukan milik klien ini, atau kedaluwarsa")
+        if not limiter.allow(peer or "unknown"):
             raise HTTPException(status_code=429, detail="terlalu banyak permintaan")
 
     @app.get("/", response_class=HTMLResponse)
-    async def index() -> HTMLResponse:
-        token = secrets.token_urlsafe(24)
-        csrf_tokens[token] = time.time() + CSRF_TTL_S
+    async def index(request: Request) -> HTMLResponse:
+        peer = request.client.host if request.client else ""
+        token = issue_csrf(peer)
         html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         return HTMLResponse(html.replace("__AEGIS_CSRF__", token))
 
     @app.get("/live", response_class=HTMLResponse)
-    async def live_console() -> HTMLResponse:
-        token = secrets.token_urlsafe(24)
-        csrf_tokens[token] = time.time() + CSRF_TTL_S
+    async def live_console(request: Request) -> HTMLResponse:
+        peer = request.client.host if request.client else ""
+        token = issue_csrf(peer)
         html = (STATIC_DIR / "live.html").read_text(encoding="utf-8")
         return HTMLResponse(
             html.replace("__AEGIS_CSRF__", token),
@@ -230,8 +324,19 @@ def create_app(engine: Any, hub: Hub) -> FastAPI:
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket, csrf: str = "") -> None:
+        peer = ws.client.host if ws.client else ""
+        scheme = "https" if ws.url.scheme.lower() == "wss" else "http"
+        allowed, _, reason = authorize_peer(
+            peer, scheme, ws.headers.get("Authorization", "")
+        )
+        if not allowed or not ws_limiter.allow(peer or "unknown"):
+            audit_security_event("dashboard_ws_denied", peer, reason or "websocket rate limit")
+            await ws.close(code=4429 if allowed else 4403)
+            return
+
         _purge(csrf_tokens)
-        if csrf not in csrf_tokens:
+        record = csrf_tokens.get(csrf)
+        if not isinstance(record, dict) or record.get("client") != peer:
             await ws.close(code=4403)
             return
         await ws.accept()
@@ -255,7 +360,8 @@ def create_app(engine: Any, hub: Hub) -> FastAPI:
             raise HTTPException(status_code=404, detail="aksi tidak dikenal")
         token = secrets.token_urlsafe(16)
         _purge(pending)
-        pending[token] = {"action": action, "exp": time.time() + TOKEN_TTL_S}
+        peer = request.client.host if request.client else ""
+        pending[token] = {"action": action, "exp": time.time() + TOKEN_TTL_S, "client": peer}
         return JSONResponse(
             {
                 "token": token,
@@ -272,8 +378,9 @@ def create_app(engine: Any, hub: Hub) -> FastAPI:
         token = str(body.get("token", ""))
         phrase = str(body.get("phrase", "")).strip()
         _purge(pending)
+        peer = request.client.host if request.client else ""
         record = pending.pop(token, None)
-        if not record or record["action"] != action:
+        if not record or record["action"] != action or record.get("client") != peer:
             raise HTTPException(status_code=400, detail="token konfirmasi tidak valid atau kedaluwarsa")
         expected = CONFIRM_PHRASES[action]
         if phrase.upper() != expected.upper():
