@@ -27,11 +27,15 @@ class LiveConsoleTests(unittest.TestCase):
         async def engine_state():
             return {"mode":"PAPER","connected":True,"symbol":"BTC/USDT"}
 
+        def engine_history():
+            return {"orders": [], "trades": [], "signals": []}
+
         self.engine = SimpleNamespace(
             settings=self.settings,
             broker=self.broker,
             mode=SimpleNamespace(value="PAPER"),
             state=engine_state,
+            history=engine_history,
         )
         self.hub = Hub()
         self.client = TestClient(create_app(self.engine, self.hub))
