@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS market_memory (
     regime TEXT, side TEXT, signal_score REAL, atr REAL, atr_pct_rank REAL,
     htf_trend TEXT, decision TEXT, gate_passed INTEGER,
     strategy_version TEXT, context_json TEXT NOT NULL,
-    UNIQUE(symbol, timeframe, bar_ts)
+    UNIQUE(symbol, timeframe, bar_ts, strategy_version)
 );
 CREATE TABLE IF NOT EXISTS trade_experiences (
     position_id TEXT PRIMARY KEY,
@@ -483,7 +483,7 @@ class AuditLog:
                 regime, side, signal_score, atr, atr_pct_rank, htf_trend,
                 decision, gate_passed, strategy_version, context_json)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(symbol,timeframe,bar_ts) DO UPDATE SET
+               ON CONFLICT(symbol,timeframe,bar_ts,strategy_version) DO UPDATE SET
                 ts=excluded.ts, source=excluded.source, close=excluded.close,
                 spread_bps=excluded.spread_bps, regime=excluded.regime,
                 side=excluded.side, signal_score=excluded.signal_score,
