@@ -153,7 +153,7 @@ class Engine:
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("w", encoding="utf-8") as handle:
                 handle.write(
-                    f"kill-switch aktif {time.strftime('%Y-%m-%d %H:%M:%S')}\\n"
+                    f"kill-switch aktif {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
                 )
                 handle.flush()
                 os.fsync(handle.fileno())
