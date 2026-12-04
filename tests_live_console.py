@@ -38,7 +38,7 @@ class LiveConsoleTests(unittest.TestCase):
             history=engine_history,
         )
         self.hub = Hub()
-        self.client = TestClient(create_app(self.engine, self.hub))
+        self.client = TestClient(create_app(self.engine, self.hub), client=("127.0.0.1", 50000))
         self.page = self.client.get("/live")
         self.assertEqual(self.page.status_code, 200)
         match = re.search(r'<meta name="aegis-csrf" content="([^"]+)"', self.page.text)
