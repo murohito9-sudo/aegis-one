@@ -331,18 +331,15 @@ class PaperBroker:
 
 
 def build_broker(settings: Settings, audit: AuditLog) -> Broker:
-    """Pabrik broker. Fail closed: tanpa pagar lengkap, live ditolak.
+    """Bangun broker PAPER saja.
 
-    Live hanya dibangun bila ``AEGIS_LIVE_MODE=true`` **dan** seluruh pagar di
-    ``live.LiveBroker._check_gates`` terpenuhi (frasa persetujuan, kredensial,
-    daftar putih simbol, batas notional). Kalau salah satu gagal, start ditolak
-    sebelum ada satu pun request ke exchange.
+    LIVE sengaja dinonaktifkan pada level pabrik broker. Flag konfigurasi,
+    kredensial, dry-run, allowlist, atau adapter yang diinjeksi tidak dapat
+    membuka jalur eksekusi nyata. Penolakan terjadi sebelum koneksi jaringan.
     """
     if settings.live_mode:
-        from live import LiveBroker, LiveRefused  # impor lokal: hindari siklus
-
-        try:
-            return LiveBroker(settings, audit)
-        except LiveRefused as exc:
-            raise LiveBrokerUnavailable(f"live ditolak: {exc}") from exc
+        raise LiveBrokerUnavailable(
+            "LIVE dinonaktifkan secara permanen pada build ini; "
+            "gunakan PAPER untuk seluruh pengujian."
+        )
     return PaperBroker(settings, audit, initial_balance=settings.initial_equity)
