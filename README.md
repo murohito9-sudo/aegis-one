@@ -508,10 +508,19 @@ Telegram, token bot, atau dependensi jaringan tambahan.
 | 16 | Telegram System | **tidak diikutkan** | — |
 | 17 | Voice System | ada | `voice.py` — narasi + TTS opsional (`espeak`/`say`) |
 | 18 | Web Dashboard | ada | `dashboard.py` + `static/index.html` |
-| 19 | Database & Memory | ada | `logger.py` (SQLite + JSONL) + migrasi kolom |
+| 19 | Database & Long-Term Memory | ada | `logger.py` (SQLite: market memory, trade experiences, insights, strategy versions) + JSONL |
 | 20 | Security & Reliability | ada | `security.py` — hash chain, rate limit, pemindai rahasia |
 | 21 | Monitoring & Recovery | ada | `monitor.py` — health, heartbeat, backup/restore |
 | 22 | Deployment & Testing | ada | `Dockerfile`, `.github/workflows/ci.yml`, unit/regression tests |
+
+### Long-Term Memory (SQLite)
+
+AEGIS menyimpan satu observasi per candle tertutup, konteks sinyal, hasil trade
+PAPER yang sudah ditutup, fingerprint versi strategi, ringkasan pembelajaran,
+dan hasil validasi kandidat. Insight per konteks pasar baru ditandai
+`needs_validation` setelah minimal 10 pengalaman tertutup. Kandidat strategi
+tidak pernah aktif otomatis; perubahan parameter memerlukan validasi out-of-
+sample / walk-forward dan review. Detail: [docs/learning-memory.md](docs/learning-memory.md).
 
 Endpoint baru: `GET /api/briefing` (situasi, bukti, keputusan, keyakinan),
 `GET /api/health` (umur tick, error beruntun, disk, heartbeat),
