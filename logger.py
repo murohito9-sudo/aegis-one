@@ -13,6 +13,7 @@ masuk ke sini. Tidak ada jalur keputusan yang tidak tercatat.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import sqlite3
 import threading
@@ -55,6 +56,43 @@ CREATE TABLE IF NOT EXISTS actions (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, action TEXT,
     actor TEXT, status TEXT, detail TEXT
 );
+CREATE TABLE IF NOT EXISTS market_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL, symbol TEXT NOT NULL, timeframe TEXT NOT NULL,
+    bar_ts REAL NOT NULL, source TEXT, close REAL, spread_bps REAL,
+    regime TEXT, side TEXT, signal_score REAL, atr REAL, atr_pct_rank REAL,
+    htf_trend TEXT, decision TEXT, gate_passed INTEGER,
+    strategy_version TEXT, context_json TEXT NOT NULL,
+    UNIQUE(symbol, timeframe, bar_ts)
+);
+CREATE TABLE IF NOT EXISTS trade_experiences (
+    position_id TEXT PRIMARY KEY,
+    created_at REAL NOT NULL, opened_at REAL, closed_at REAL NOT NULL,
+    symbol TEXT, side TEXT, entry REAL, exit REAL, size REAL,
+    pnl REAL, r_multiple REAL, mae_r REAL, mfe_r REAL,
+    fees REAL, close_reason TEXT, regime TEXT, signal_score REAL,
+    strategy_version TEXT, outcome TEXT, entry_context TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS strategy_versions (
+    version_id TEXT PRIMARY KEY, created_at REAL NOT NULL,
+    parent_version TEXT, status TEXT NOT NULL, params_json TEXT NOT NULL,
+    checksum TEXT NOT NULL, notes TEXT
+);
+CREATE TABLE IF NOT EXISTS learning_insights (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint TEXT NOT NULL UNIQUE,
+    created_at REAL NOT NULL, scope_key TEXT NOT NULL, sample_size INTEGER NOT NULL,
+    avg_r REAL NOT NULL, win_rate REAL NOT NULL,
+    avg_mae_r REAL NOT NULL, avg_mfe_r REAL NOT NULL,
+    last_trade_ts REAL NOT NULL, status TEXT NOT NULL, evidence_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS learning_validation_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, candidate_version TEXT NOT NULL,
+    created_at REAL NOT NULL, method TEXT NOT NULL, sample_count INTEGER NOT NULL,
+    status TEXT NOT NULL, metrics_json TEXT NOT NULL, notes TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_market_memory_symbol_bar ON market_memory(symbol, timeframe, bar_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_trade_experiences_symbol_close ON trade_experiences(symbol, closed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trade_experiences_regime ON trade_experiences(regime, side);
 CREATE INDEX IF NOT EXISTS idx_orders_ts ON orders(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_equity_ts ON equity(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
@@ -178,15 +216,16 @@ class AuditLog:
             "mfe_r": "REAL DEFAULT 0",
             "fees": "REAL DEFAULT 0",
             "entry_fee": "REAL DEFAULT 0",
+            "signal_id": "TEXT",
+            "strategy_version": "TEXT",
+            "entry_context": "TEXT NOT NULL DEFAULT '{}'",
         }
-        try:
-            existing = {row["name"] for row in self._conn.execute("PRAGMA table_info(positions)")}
-        except sqlite3.Error:
-            return
+        existing = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(positions)")
+        }
         for column, decl in wanted.items():
             if column not in existing:
-                with contextlib.suppress(sqlite3.Error):
-                    self._conn.execute(f"ALTER TABLE positions ADD COLUMN {column} {decl}")
+                self._conn.execute(f"ALTER TABLE positions ADD COLUMN {column} {decl}")
 
     # ------------------------------------------------------------------ #
     # Internal
@@ -283,10 +322,14 @@ class AuditLog:
         self._exec(
             """INSERT OR REPLACE INTO positions
                (position_id, symbol, side, entry, size, stop, take_profit,
-                opened_at, status)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            (pos["position_id"], pos["symbol"], pos["side"], pos["entry"],
-             pos["size"], pos["stop"], pos["take_profit"], pos["opened_at"], "open"),
+                opened_at, status, signal_id, strategy_version, entry_context)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                pos["position_id"], pos["symbol"], pos["side"], pos["entry"],
+                pos["size"], pos["stop"], pos["take_profit"], pos["opened_at"], "open",
+                pos.get("signal_id"), pos.get("strategy_version"),
+                json.dumps(pos.get("entry_context") or {}, ensure_ascii=False, default=str),
+            ),
         )
 
     def log_position_close(
