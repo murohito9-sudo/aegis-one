@@ -755,6 +755,21 @@ class Engine:
 
         # 3. Kelola posisi (hanya bila ada harga).
         closed_bars = snap.candles.iloc[:-1].reset_index(drop=True)
+        if not closed_bars.empty:
+            self._remember_market_observation(
+                snap,
+                closed_bars,
+                {
+                    "side": None,
+                    "score": None,
+                    "regime": "not_evaluated",
+                    "atr": None,
+                    "atr_pct_rank": None,
+                    "htf_trend": "unknown",
+                    "vetoes": [],
+                },
+                "MARKET_OBSERVED" if gate.passed else "DATA_GATE_BLOCKED",
+            )
         self._manage_positions(snap, closed_bars)
 
         # 4. Entry baru.
@@ -1050,7 +1065,7 @@ class Engine:
         self,
         snap: MarketSnapshot,
         closed_bars: pd.DataFrame,
-        signal: Signal,
+        signal: Signal | dict[str, Any],
         decision: str,
     ) -> None:
         if closed_bars.empty:
@@ -1064,6 +1079,7 @@ class Engine:
             value = row.get(key)
             if value is not None and pd.notna(value):
                 bar[key] = float(value)
+        signal_payload = signal.as_dict() if isinstance(signal, Signal) else signal
         self.audit.record_market_observation(
             symbol=snap.symbol,
             timeframe=snap.timeframe,
@@ -1072,7 +1088,7 @@ class Engine:
             close=float(row["close"]),
             spread_bps=float(spread) if spread is not None else None,
             gate_passed=self.last_gate_passed,
-            signal=signal.as_dict(),
+            signal=signal_payload,
             decision=decision,
             strategy_version=self.strategy_version,
             context={
