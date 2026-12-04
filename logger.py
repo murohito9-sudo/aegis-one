@@ -61,6 +61,10 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 """
 
 
+class AuditStoreCorrupt(RuntimeError):
+    """Audit database is corrupt or cannot be safely opened."""
+
+
 class AuditLog:
     """SQLite + JSONL. Aman dipakai dari thread dashboard maupun loop engine."""
 
@@ -71,11 +75,64 @@ class AuditLog:
         if self.jsonl_path:
             self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(SCHEMA)
-        self._migrate()
-        self._conn.commit()
+        try:
+            self._conn = sqlite3.connect(
+                self.db_path,
+                check_same_thread=False,
+                timeout=10.0,
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout=10000")
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=FULL")
+            check = self._conn.execute("PRAGMA quick_check").fetchone()
+            if not check or check[0] != "ok":
+                raise AuditStoreCorrupt(
+                    f"database audit tidak lolos quick_check: {check[0] if check else 'no result'}"
+                )
+            self._conn.executescript(SCHEMA)
+            self._migrate()
+            self._conn.commit()
+        except (sqlite3.DatabaseError, OSError) as exc:
+            connection = getattr(self, "_conn", None)
+            if connection is not None:
+                with contextlib.suppress(Exception):
+                    connection.close()
+            if isinstance(exc, AuditStoreCorrupt):
+                raise
+            raise AuditStoreCorrupt(
+                f"database audit tidak dapat dibuka dengan aman: {type(exc).__name__}"
+            ) from exc
+
+    def integrity_check(self) -> dict[str, Any]:
+        """Run SQLite's full integrity check and return a JSON-safe result."""
+        with self._lock:
+            rows = self._conn.execute("PRAGMA integrity_check").fetchall()
+        messages = [str(row[0]) for row in rows]
+        return {"ok": messages == ["ok"], "messages": messages}
+
+    def recovery_state(self) -> dict[str, Any]:
+        """Report persisted exposure and the last durable account snapshot."""
+        with self._lock:
+            position_rows = self._conn.execute(
+                "SELECT position_id, symbol, side, size, entry, stop, take_profit, opened_at "
+                "FROM positions WHERE status='open' ORDER BY opened_at"
+            ).fetchall()
+            order_rows = self._conn.execute(
+                "SELECT client_id, symbol, side, type, status, filled, qty, updated_at "
+                "FROM orders WHERE status IN ('NEW','OPEN','PARTIALLY_FILLED') "
+                "ORDER BY updated_at"
+            ).fetchall()
+            equity_row = self._conn.execute(
+                "SELECT ts, equity, balance, unrealized, realized, drawdown "
+                "FROM equity ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return {
+            "open_positions": [dict(row) for row in position_rows],
+            "open_orders": [dict(row) for row in order_rows],
+            "last_equity": dict(equity_row) if equity_row else None,
+            "recovery_required": bool(position_rows),
+        }
 
     def _migrate(self) -> None:
         """Tambahkan kolom baru ke basis data lama tanpa menghapus data."""
@@ -226,6 +283,16 @@ class AuditLog:
     # ------------------------------------------------------------------ #
     # Baca (dashboard)
     # ------------------------------------------------------------------ #
+    def all_orders(self) -> list[dict[str, Any]]:
+        """Return all durable order records for idempotent PAPER recovery."""
+        rows = self._query("SELECT * FROM orders ORDER BY ts, client_id")
+        for row in rows:
+            try:
+                row["meta"] = json.loads(row["meta"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                row["meta"] = {}
+        return rows
+
     def recent_orders(self, limit: int = 40) -> list[dict[str, Any]]:
         rows = self._query("SELECT * FROM orders ORDER BY ts DESC LIMIT ?", (limit,))
         for r in rows:
