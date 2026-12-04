@@ -465,6 +465,23 @@ Selama pengembangan:
 Halaman LIVE hanya menjelaskan status dan batasan. Tidak ada panduan aktivasi
 atau pengoperasian transaksi nyata dalam dokumentasi pengembangan ini.
 
+### Pengamanan akses console lokal
+
+Semua route HTTP dan WebSocket dashboard dibatasi ke alamat loopback secara
+default. Untuk menambahkan login operator, atur AEGIS_DASHBOARD_PASSWORD
+dengan password acak minimal 20 karakter; username HTTP Basic adalah aegis.
+Akses non-lokal hanya diterima melalui HTTPS. Jangan mengekspos port dashboard
+HTTP secara langsung ke internet. Untuk administrasi jarak jauh, utamakan SSH
+tunnel ke host lokal; reverse proxy HTTPS harus menjadi satu-satunya pintu
+masuk dan hanya mempercayai proxy tepercaya.
+
+Token CSRF terikat pada alamat klien, token aksi dua langkah juga terikat pada
+klien pemintanya, dan WebSocket menerapkan pembatasan akses tersendiri.
+Dashboard mengirim header anti-cache, anti-framing, no-sniff, dan kebijakan
+referrer/permissions. Password dibaca hanya dari environment, tidak dikirim
+ke browser, dan tidak ditulis ke audit log. Ketiadaan password tidak membuka
+akses jaringan: klien non-loopback tetap ditolak.
+
 ## 9f. Peta sistem (registri 22 lapisan)
 
 Registri 22 sistem dari dokumen arsitektur dipetakan ke modul nyata di repo ini.
