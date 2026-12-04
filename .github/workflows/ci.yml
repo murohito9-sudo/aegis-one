@@ -35,6 +35,8 @@ jobs:
         run: python -m unittest -v tests_live_lock
       - name: Dashboard security regression tests
         run: python -m unittest -v tests_dashboard_security
+      - name: Persistent emergency kill-switch regression tests
+        run: python -m unittest -v tests_kill_switch_security
       - name: Smoke test (offline, tanpa jaringan)
         run: python main.py --offline --ticks 12 --no-dashboard --interval 0
   ui-browser:
