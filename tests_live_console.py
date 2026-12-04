@@ -99,6 +99,20 @@ class LiveConsoleTests(unittest.TestCase):
         self.assertNotIn(secret, response.text)
         self.assertNotIn("last_error", data)
 
+    def test_all_api_routes_share_the_rate_limit(self):
+        # /api/history did not previously use the shared limiter.
+        for _ in range(240):
+            response = self.client.get(
+                "/api/history",
+                headers={"X-AEGIS-CSRF": self.csrf},
+            )
+            self.assertEqual(response.status_code, 200)
+        limited = self.client.get(
+            "/api/history",
+            headers={"X-AEGIS-CSRF": self.csrf},
+        )
+        self.assertEqual(limited.status_code, 429)
+
     def test_status_reports_only_allowlisted_operational_fields(self):
         response = self.client.get(
             "/api/live/status",
