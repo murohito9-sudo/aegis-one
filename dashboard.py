@@ -169,10 +169,14 @@ def create_app(engine: Any, hub: Hub) -> FastAPI:
     limiter = RateLimiter(capacity=240, window_s=60.0)
 
     def check_csrf(request: Request) -> None:
+        """Validasi sesi dan batasi setiap endpoint API dengan satu kebijakan."""
         token = request.headers.get("X-AEGIS-CSRF", "")
         _purge(csrf_tokens)
         if token not in csrf_tokens:
             raise HTTPException(status_code=403, detail="token sesi tidak valid atau kedaluwarsa")
+        client = request.client.host if request.client else "?"
+        if not limiter.allow(client):
+            raise HTTPException(status_code=429, detail="terlalu banyak permintaan")
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
@@ -194,17 +198,11 @@ def create_app(engine: Any, hub: Hub) -> FastAPI:
     @app.get("/api/live/status")
     async def live_status(request: Request) -> JSONResponse:
         check_csrf(request)
-        client = request.client.host if request.client else "?"
-        if not limiter.allow(client):
-            raise HTTPException(status_code=429, detail="terlalu banyak permintaan")
         return JSONResponse(_live_status_snapshot(engine))
 
     @app.get("/api/state")
     async def state(request: Request) -> JSONResponse:
         check_csrf(request)
-        client = request.client.host if request.client else "?"
-        if not limiter.allow(client):
-            raise HTTPException(status_code=429, detail="terlalu banyak permintaan")
         return JSONResponse(await engine.state())
 
     @app.get("/api/history")
