@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+from dataclasses import asdict
 import os
 import signal
 import sys
@@ -70,6 +71,15 @@ class Engine:
             raise RuntimeError("AEGIS LIVE dinonaktifkan sementara pada V3 sampai gerbang keselamatan selesai diuji. Gunakan PAPER.")
         self.settings = settings
         self.audit = AuditLog(settings.db_path, settings.jsonl_path)
+        self.strategy_version = self.audit.register_strategy_version(
+            {
+                "strategy": asdict(settings.strategy),
+                "risk": asdict(settings.risk),
+                "execution": asdict(settings.execution),
+            },
+            status="active",
+            notes="Runtime configuration fingerprint. Learning memory never changes this automatically.",
+        )
         self.alerts = Alerts(self.audit)
         self.alerts.subscribe(self.alerts.to_stdout)
         self.risk = RiskManager(
@@ -599,6 +609,8 @@ class Engine:
             },
             "markers": self.markers[-40:],
             "events": self.audit.recent_events(45),
+            "learning_memory": self.audit.learning_summary(),
+            "strategy_version": self.strategy_version,
             "last_price": snap.last_price if snap is not None else None,
             "last_closed_bar_ts": float(closed_candles["ts"].iloc[-1]) if len(closed_candles) else None,
             "last_tick_ts": self.last_tick_ts,
@@ -936,6 +948,23 @@ class Engine:
                 "position_id": pos.position_id, "symbol": pos.symbol, "side": pos.side,
                 "entry": pos.entry, "size": pos.size, "stop": pos.stop,
                 "take_profit": pos.take_profit, "opened_at": pos.opened_at,
+                "signal_id": signal.signal_id,
+                "strategy_version": self.strategy_version,
+                "entry_context": {
+                    "signal": signal.as_dict(),
+                    "strategy_version": self.strategy_version,
+                    "snapshot": {
+                        "ts": snap.ts,
+                        "bar_ts": snap.last_bar_ts,
+                        "source": snap.source,
+                        "last_price": snap.last_price,
+                        "spread_bps": snap.spread_bps,
+                    },
+                    "gate": {
+                        "passed": self.last_gate_passed,
+                        "summary": self.last_gate_summary,
+                    },
+                },
             }
         )
         # Kirim SL dan TP ke broker SEGERA setelah entry — bukan hanya dipantau bot.
@@ -1000,7 +1029,11 @@ class Engine:
         else:
             reason = "stop_loss"
         trade = self.risk.close_position(pos, fill.price, fill.fee, reason)
-        self.audit.log_position_close(pos.position_id, fill.price, trade.pnl, trade.r_multiple, reason)
+        self.audit.log_position_close(
+            pos.position_id, fill.price, trade.pnl, trade.r_multiple, reason,
+            mae_r=trade.mae_r, mfe_r=trade.mfe_r, fees=trade.fees,
+            entry_fee=trade.entry_fee,
+        )
         self.markers.append({"ts": time.time(), "price": fill.price, "kind": "exit", "side": pos.side})
         self.alerts.send(
             "exit", f"{pos.side} {pos.symbol} {reason} @ {fill.price:.2f} PnL {trade.pnl:+.2f} "
@@ -1009,6 +1042,46 @@ class Engine:
         )
         if trade.pnl < 0:
             self._apply_loss_cooldown()
+
+    # ------------------------------------------------------------------ #
+    # Long-term memory
+    # ------------------------------------------------------------------ #
+    def _remember_market_observation(
+        self,
+        snap: MarketSnapshot,
+        closed_bars: pd.DataFrame,
+        signal: Signal,
+        decision: str,
+    ) -> None:
+        if closed_bars.empty:
+            return
+        row = closed_bars.iloc[-1]
+        spread = snap.spread_bps
+        if pd.isna(spread) or spread in (float("inf"), float("-inf")):
+            spread = None
+        bar = {}
+        for key in ("ts", "open", "high", "low", "close", "volume"):
+            value = row.get(key)
+            if value is not None and pd.notna(value):
+                bar[key] = float(value)
+        self.audit.record_market_observation(
+            symbol=snap.symbol,
+            timeframe=snap.timeframe,
+            bar_ts=float(row["ts"]),
+            source=snap.source,
+            close=float(row["close"]),
+            spread_bps=float(spread) if spread is not None else None,
+            gate_passed=self.last_gate_passed,
+            signal=signal.as_dict(),
+            decision=decision,
+            strategy_version=self.strategy_version,
+            context={
+                "bar": bar,
+                "snapshot_ts": snap.ts,
+                "last_price": snap.last_price,
+                "gate_summary": self.last_gate_summary,
+            },
+        )
 
     # ------------------------------------------------------------------ #
     # Entry
@@ -1052,8 +1125,10 @@ class Engine:
         )
         self.last_signal = signal
         self.audit.log_signal(signal.as_dict(), "EVALUATED")
+        self._remember_market_observation(snap, closed_bars, signal, "EVALUATED")
 
         if not signal.actionable:
+            self._remember_market_observation(snap, closed_bars, signal, "NO_TRADE")
             self.audit.log_event(
                 "info", "no_trade",
                 f"tidak ada entry: {'; '.join(signal.vetoes) or 'skor belum cukup'}",
@@ -1079,6 +1154,7 @@ class Engine:
         )
         failed = [c for c in checks if not c.ok]
         if failed:
+            self._remember_market_observation(snap, closed_bars, signal, "BLOCKED")
             self.audit.log_signal(signal.as_dict(), "BLOCKED")
             self.audit.log_event(
                 "warning", "pretrade_blocked",
@@ -1091,6 +1167,7 @@ class Engine:
             signal.entry, signal.stop, risk_multiplier=risk_mult
         )
         if not sizing.valid:
+            self._remember_market_observation(snap, closed_bars, signal, "BLOCKED_SIZING")
             self.audit.log_signal(signal.as_dict(), "BLOCKED")
             self.audit.log_event("warning", "sizing_invalid", sizing.detail)
             return
@@ -1131,11 +1208,13 @@ class Engine:
                 )
             )
         except OrderRejected as exc:
+            self._remember_market_observation(snap, closed_bars, signal, "REJECTED")
             self.audit.log_signal(signal.as_dict(), "REJECTED")
             self.audit.log_event("error", "order_rejected", f"order ditolak broker: {exc}")
             return
 
         self.risk.last_traded_bar_ts = bar_ts
+        self._remember_market_observation(snap, closed_bars, signal, "EXECUTED")
         self.audit.log_signal(signal.as_dict(), "EXECUTED")
         # Isi segera pada tick ini juga supaya SL/TP terpasang tanpa jeda.
         self._process_fills(self.broker.on_price(snap), snap)
