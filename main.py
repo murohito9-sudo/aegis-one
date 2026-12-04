@@ -158,11 +158,15 @@ class Engine:
                 handle.flush()
                 os.fsync(handle.fileno())
         except OSError as exc:
-            self.audit.log_event(
-                "critical", "kill_switch_persist_failed",
-                f"kill-switch tidak dapat disimpan ({type(exc).__name__}); proses dihentikan",
-            )
+            # Stop first: even an audit-database failure must not keep the loop alive.
             self.running = False
+            try:
+                self.audit.log_event(
+                    "critical", "kill_switch_persist_failed",
+                    f"kill-switch tidak dapat disimpan ({type(exc).__name__}); proses dihentikan",
+                )
+            except Exception:
+                pass
             raise RuntimeError(
                 "KILL-SWITCH tidak dapat dipersistenkan; proses dihentikan dan perlu pemeriksaan operator."
             ) from exc
