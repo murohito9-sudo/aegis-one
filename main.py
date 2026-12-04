@@ -95,8 +95,11 @@ class Engine:
             getattr(self.broker, "recovered_partial_orders", 0)
         )
         self.recovery_required = bool(
-            self.recovery_state["open_positions"]
+            self.recovery_state.get("recovery_required")
+            or self.recovery_state["open_positions"]
             or self.recovery_state["partial_orders"]
+            or self.recovery_state.get("orphaned_entry_orders")
+            or self.recovery_state.get("account_rebuild_required")
         )
         if self.recovery_required:
             self.audit.log_event(
@@ -918,6 +921,16 @@ class Engine:
         if signal is None:
             return
         pos = self.risk.open_position(signal, fill.qty, fill.price, fill.fee)
+        # Persist the association before persisting the position row. If a
+        # crash lands between these writes, recovery sees an orphaned entry fill
+        # and keeps the engine SAFE instead of silently forgetting the exposure.
+        entry_order = next(
+            (order for order in self.broker.all_orders() if order.client_id == fill.client_id),
+            None,
+        )
+        if entry_order is not None:
+            entry_order.meta["position_id"] = pos.position_id
+            self.audit.log_order(entry_order.as_dict())
         self.audit.log_position_open(
             {
                 "position_id": pos.position_id, "symbol": pos.symbol, "side": pos.side,
