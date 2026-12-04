@@ -301,13 +301,255 @@ class AuditLog:
         fees: float = 0.0,
         entry_fee: float = 0.0,
     ) -> None:
+        closed_at = time.time()
         self._exec(
             """UPDATE positions SET closed_at=?, exit=?, pnl=?, r_multiple=?,
                close_reason=?, status='closed', mae_r=?, mfe_r=?, fees=?, entry_fee=?
                WHERE position_id=?""",
-            (time.time(), exit_price, pnl, r_multiple, reason,
+            (closed_at, exit_price, pnl, r_multiple, reason,
              mae_r, mfe_r, fees, entry_fee, position_id),
         )
+        rows = self._query("SELECT * FROM positions WHERE position_id=?", (position_id,))
+        if not rows:
+            return
+        position = rows[0]
+        try:
+            context = json.loads(position.get("entry_context") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            context = {}
+        if not isinstance(context, dict):
+            context = {}
+        signal = context.get("signal", {})
+        if not isinstance(signal, dict):
+            signal = {}
+        outcome = "win" if pnl > 0 else "loss" if pnl < 0 else "breakeven"
+        values = (
+            position_id, closed_at, position.get("opened_at"), closed_at,
+            position.get("symbol"), position.get("side"), position.get("entry"),
+            exit_price, position.get("size"), pnl, r_multiple, mae_r, mfe_r,
+            fees + entry_fee, reason, signal.get("regime"), signal.get("score"),
+            position.get("strategy_version"), outcome,
+            json.dumps(context, ensure_ascii=False, default=str),
+        )
+        with self._lock:
+            self._conn.execute(
+                """INSERT OR IGNORE INTO trade_experiences
+                   (position_id, created_at, opened_at, closed_at, symbol, side, entry,
+                    exit, size, pnl, r_multiple, mae_r, mfe_r, fees, close_reason,
+                    regime, signal_score, strategy_version, outcome, entry_context)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                values,
+            )
+            self._conn.commit()
+        self.refresh_learning_insights(min_samples=10)
+
+    def register_strategy_version(
+        self,
+        params: dict[str, Any],
+        parent_version: str | None = None,
+        status: str = "active",
+        notes: str = "",
+    ) -> str:
+        """Persist a deterministic configuration fingerprint.
+
+        Candidate versions are recorded only; they never replace the active
+        strategy automatically.
+        """
+        params_json = json.dumps(params, sort_keys=True, ensure_ascii=False, default=str)
+        checksum = hashlib.sha256(params_json.encode("utf-8")).hexdigest()
+        version_id = f"strategy-{checksum[:16]}"
+        if status not in {"active", "candidate", "archived", "rejected"}:
+            raise ValueError("status versi strategi tidak valid")
+        with self._lock:
+            if status == "active":
+                self._conn.execute(
+                    "UPDATE strategy_versions SET status='archived' WHERE status='active' AND version_id<>?",
+                    (version_id,),
+                )
+            self._conn.execute(
+                """INSERT OR IGNORE INTO strategy_versions
+                   (version_id, created_at, parent_version, status, params_json, checksum, notes)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (version_id, time.time(), parent_version, status, params_json, checksum, notes),
+            )
+            if status == "active":
+                self._conn.execute(
+                    "UPDATE strategy_versions SET status='active' WHERE version_id=?",
+                    (version_id,),
+                )
+            self._conn.commit()
+        return version_id
+
+    def save_strategy_candidate(
+        self, params: dict[str, Any], parent_version: str, notes: str = ""
+    ) -> str:
+        """Save a candidate only; this does not activate or modify runtime strategy."""
+        return self.register_strategy_version(
+            params, parent_version=parent_version, status="candidate", notes=notes
+        )
+
+    def record_validation_run(
+        self,
+        candidate_version: str,
+        method: str,
+        sample_count: int,
+        status: str,
+        metrics: dict[str, Any],
+        notes: str = "",
+    ) -> int:
+        if status not in {"passed", "failed", "inconclusive", "running"}:
+            raise ValueError("status validasi tidak valid")
+        cur = self._exec(
+            """INSERT INTO learning_validation_runs
+               (candidate_version, created_at, method, sample_count, status, metrics_json, notes)
+               VALUES (?,?,?,?,?,?,?)""",
+            (
+                candidate_version, time.time(), method, max(0, int(sample_count)),
+                status, json.dumps(metrics, ensure_ascii=False, sort_keys=True, default=str),
+                notes,
+            ),
+        )
+        return int(cur.lastrowid)
+
+    def record_market_observation(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        bar_ts: float,
+        source: str,
+        close: float,
+        spread_bps: float | None,
+        gate_passed: bool,
+        signal: dict[str, Any],
+        decision: str,
+        strategy_version: str,
+        context: dict[str, Any] | None = None,
+    ) -> None:
+        """Store one observation per closed bar, updating its final decision."""
+        signal = signal if isinstance(signal, dict) else {}
+        packed_context = {
+            **(context or {}),
+            "signal": signal,
+            "decision": decision,
+            "recorded_at": time.time(),
+        }
+        self._exec(
+            """INSERT INTO market_memory
+               (ts, symbol, timeframe, bar_ts, source, close, spread_bps,
+                regime, side, signal_score, atr, atr_pct_rank, htf_trend,
+                decision, gate_passed, strategy_version, context_json)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(symbol,timeframe,bar_ts) DO UPDATE SET
+                ts=excluded.ts, source=excluded.source, close=excluded.close,
+                spread_bps=excluded.spread_bps, regime=excluded.regime,
+                side=excluded.side, signal_score=excluded.signal_score,
+                atr=excluded.atr, atr_pct_rank=excluded.atr_pct_rank,
+                htf_trend=excluded.htf_trend, decision=excluded.decision,
+                gate_passed=excluded.gate_passed,
+                strategy_version=excluded.strategy_version,
+                context_json=excluded.context_json""",
+            (
+                time.time(), symbol, timeframe, float(bar_ts), source, float(close),
+                spread_bps, signal.get("regime"), signal.get("side"),
+                signal.get("score"), signal.get("atr"), signal.get("atr_pct_rank"),
+                signal.get("htf_trend"), decision, int(bool(gate_passed)),
+                strategy_version,
+                json.dumps(packed_context, ensure_ascii=False, default=str),
+            ),
+        )
+
+    def refresh_learning_insights(self, min_samples: int = 10) -> list[dict[str, Any]]:
+        """Aggregate closed PAPER experiences; findings never alter strategy parameters."""
+        groups = self._query(
+            """SELECT symbol, side, COALESCE(regime,'unknown') AS regime,
+                      COUNT(*) AS sample_size, AVG(r_multiple) AS avg_r,
+                      AVG(CASE WHEN pnl>0 THEN 1.0 ELSE 0.0 END) AS win_rate,
+                      AVG(COALESCE(mae_r,0)) AS avg_mae_r,
+                      AVG(COALESCE(mfe_r,0)) AS avg_mfe_r,
+                      MAX(closed_at) AS last_trade_ts
+               FROM trade_experiences
+               GROUP BY symbol, side, COALESCE(regime,'unknown')
+               ORDER BY sample_size DESC"""
+        )
+        ready: list[dict[str, Any]] = []
+        for group in groups:
+            n = int(group["sample_size"])
+            if n < max(1, min_samples):
+                continue
+            evidence = {
+                "symbol": group["symbol"],
+                "side": group["side"],
+                "regime": group["regime"],
+                "sample_size": n,
+                "avg_r": round(float(group["avg_r"] or 0.0), 6),
+                "win_rate": round(float(group["win_rate"] or 0.0), 6),
+                "avg_mae_r": round(float(group["avg_mae_r"] or 0.0), 6),
+                "avg_mfe_r": round(float(group["avg_mfe_r"] or 0.0), 6),
+                "last_trade_ts": float(group["last_trade_ts"] or 0.0),
+            }
+            scope = f"{evidence['symbol']}|{evidence['side']}|{evidence['regime']}"
+            fingerprint = hashlib.sha256(
+                json.dumps(evidence, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            self._exec(
+                """INSERT OR IGNORE INTO learning_insights
+                   (fingerprint, created_at, scope_key, sample_size, avg_r, win_rate,
+                    avg_mae_r, avg_mfe_r, last_trade_ts, status, evidence_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    fingerprint, time.time(), scope, n, evidence["avg_r"],
+                    evidence["win_rate"], evidence["avg_mae_r"], evidence["avg_mfe_r"],
+                    evidence["last_trade_ts"], "needs_validation",
+                    json.dumps(evidence, sort_keys=True),
+                ),
+            )
+            ready.append({**evidence, "scope_key": scope, "status": "needs_validation"})
+        return ready
+
+    def learning_summary(self, min_samples: int = 10) -> dict[str, Any]:
+        """Return persistent memory counts and evidence-qualified observations."""
+        counts = self._query(
+            """SELECT
+                (SELECT COUNT(*) FROM market_memory) AS market_observations,
+                (SELECT COUNT(*) FROM trade_experiences) AS trade_experiences,
+                (SELECT COUNT(*) FROM learning_insights) AS insights,
+                (SELECT COUNT(*) FROM strategy_versions) AS strategy_versions,
+                (SELECT COUNT(*) FROM strategy_versions WHERE status='candidate') AS candidates,
+                (SELECT COUNT(*) FROM learning_validation_runs) AS validation_runs"""
+        )
+        groups = self._query(
+            """SELECT symbol, side, COALESCE(regime,'unknown') AS regime,
+                      COUNT(*) AS sample_size,
+                      AVG(CASE WHEN pnl>0 THEN 1.0 ELSE 0.0 END) AS win_rate,
+                      AVG(r_multiple) AS avg_r,
+                      MAX(closed_at) AS last_trade_ts
+               FROM trade_experiences
+               GROUP BY symbol, side, COALESCE(regime,'unknown')
+               ORDER BY sample_size DESC LIMIT 20"""
+        )
+        for row in groups:
+            row["sample_size"] = int(row["sample_size"])
+            row["sufficient_sample"] = row["sample_size"] >= min_samples
+            row["status"] = "needs_validation" if row["sufficient_sample"] else "insufficient_sample"
+        insights = self._query(
+            "SELECT scope_key, sample_size, avg_r, win_rate, status, evidence_json "
+            "FROM learning_insights ORDER BY created_at DESC LIMIT 20"
+        )
+        for item in insights:
+            try:
+                item["evidence"] = json.loads(item.pop("evidence_json") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                item["evidence"] = {}
+        return {
+            "storage": "sqlite",
+            "mode": "observe_and_learn",
+            "automatic_strategy_changes": False,
+            "minimum_samples_for_insight": min_samples,
+            "totals": counts[0] if counts else {},
+            "performance_by_market_context": groups,
+            "insights": insights,
+        }
 
     def log_action(self, action: str, actor: str, status: str, detail: str = "") -> None:
         self._exec(
