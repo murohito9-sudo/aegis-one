@@ -6,8 +6,7 @@ V2 hardening pada branch `aegis-one-v3-v2based`; belum digabung ke `main`.
 
 Jalur yang divalidasi dalam pengembangan ini adalah **PAPER / simulasi**
 dengan model biaya eksplisit — fee maker/taker, slippage, dan spread. Repository
-juga memuat kode adapter LIVE warisan, tetapi keberadaannya bukan bukti kesiapan
-produksi. Adapter tersebut tidak digunakan atau diuji dalam workflow ini; LIVE
+menyimpan stub kompatibilitas LIVE yang selalu menolak eksekusi sebelum koneksi exchange. Adapter tersebut tidak digunakan atau diuji dalam workflow ini; LIVE
 tetap restricted selama pengembangan.
 
 > Isi berkas ini bukan nasihat investasi. Tidak ada janji profit di mana pun.
@@ -66,7 +65,7 @@ aegis1/
 ├── indicators.py        # EMA, RSI Wilder, MACD, ATR, ROC, relative volume, swing, S/R, BOS
 ├── strategy.py          # regime detection, skor konfluensi, sinyal + alasan & veto
 ├── risk.py              # position sizing, SL/TP, trailing, partial TP, batas harian, drawdown
-├── execution.py         # PaperBroker (fee, slippage, timeout, dedupe) + adapter live yang menolak
+├── execution.py         # PaperBroker (fee, slippage, timeout, dedupe) + factory PAPER-only
 ├── analytics.py         # metrik kinerja, daftar P&L per trade, ekspor CSV/MD
 ├── brain.py             # AI Core: briefing & keputusan berbasis aturan (tanpa LLM)
 ├── microstructure.py    # order book, depth, imbalance, trade flow
@@ -78,7 +77,7 @@ aegis1/
 ├── security.py          # rantai hash audit, rate limit, pemindai rahasia
 ├── voice.py             # narasi briefing + TTS opsional
 ├── intelligence.py      # MTF, divergensi RSI, pola candle, squeeze (tanpa look-ahead)
-├── live.py              # adapter eksekusi nyata Binance (default mati, pagar berlapis)
+├── live.py              # stub kompatibilitas: LIVE selalu ditolak tanpa koneksi exchange
 ├── logger.py            # audit log SQLite + JSONL, alert lokal
 ├── dashboard.py         # backend FastAPI: state, history, aksi dua langkah, WebSocket
 ├── main.py              # loop utama, manajemen posisi, exception handling, graceful shutdown
@@ -450,10 +449,11 @@ Semua angka ini terlihat di dashboard: baris **Pengali risiko (adaptif)** dan
 
 ## 9e. Integrasi LIVE (restricted selama pengembangan)
 
-Repository mempertahankan adapter LIVE sebagai bagian dari riwayat arsitektur,
-tetapi jalur ini **tidak termasuk dalam lingkungan yang divalidasi** pada
-pengembangan AEGIS-ONE V2. Kode yang tersedia tidak boleh dianggap siap
-produksi hanya karena modulnya ada.
+Repository menyimpan `live.py` hanya sebagai stub kompatibilitas. Implementasi
+adapter lama telah dikarantina: konstruktor selalu menolak sebelum membaca
+kredensial, membuat klien exchange, atau melakukan request jaringan. `build_broker()`
+juga menolak LIVE secara langsung. Tidak ada konfigurasi, frasa persetujuan,
+allowlist, atau flag dry-run yang dapat membuka jalur eksekusi nyata.
 
 Selama pengembangan:
 - gunakan PAPER dan data publik/offline untuk pengujian;
@@ -464,6 +464,23 @@ Selama pengembangan:
 
 Halaman LIVE hanya menjelaskan status dan batasan. Tidak ada panduan aktivasi
 atau pengoperasian transaksi nyata dalam dokumentasi pengembangan ini.
+
+### Pengamanan akses console lokal
+
+Semua route HTTP dan WebSocket dashboard dibatasi ke alamat loopback secara
+default. Untuk menambahkan login operator, atur AEGIS_DASHBOARD_PASSWORD
+dengan password acak minimal 20 karakter; username HTTP Basic adalah aegis.
+Akses non-lokal hanya diterima melalui HTTPS. Jangan mengekspos port dashboard
+HTTP secara langsung ke internet. Untuk administrasi jarak jauh, utamakan SSH
+tunnel ke host lokal; reverse proxy HTTPS harus menjadi satu-satunya pintu
+masuk dan hanya mempercayai proxy tepercaya.
+
+Token CSRF terikat pada alamat klien, token aksi dua langkah juga terikat pada
+klien pemintanya, dan WebSocket menerapkan pembatasan akses tersendiri.
+Dashboard mengirim header anti-cache, anti-framing, no-sniff, dan kebijakan
+referrer/permissions. Password dibaca hanya dari environment, tidak dikirim
+ke browser, dan tidak ditulis ke audit log. Ketiadaan password tidak membuka
+akses jaringan: klien non-loopback tetap ditolak.
 
 ## 9f. Peta sistem (registri 22 lapisan)
 
@@ -491,10 +508,19 @@ Telegram, token bot, atau dependensi jaringan tambahan.
 | 16 | Telegram System | **tidak diikutkan** | — |
 | 17 | Voice System | ada | `voice.py` — narasi + TTS opsional (`espeak`/`say`) |
 | 18 | Web Dashboard | ada | `dashboard.py` + `static/index.html` |
-| 19 | Database & Memory | ada | `logger.py` (SQLite + JSONL) + migrasi kolom |
+| 19 | Database & Long-Term Memory | ada | `logger.py` (SQLite: market memory, trade experiences, insights, strategy versions) + JSONL |
 | 20 | Security & Reliability | ada | `security.py` — hash chain, rate limit, pemindai rahasia |
 | 21 | Monitoring & Recovery | ada | `monitor.py` — health, heartbeat, backup/restore |
 | 22 | Deployment & Testing | ada | `Dockerfile`, `.github/workflows/ci.yml`, unit/regression tests |
+
+### Long-Term Memory (SQLite)
+
+AEGIS menyimpan satu observasi per candle tertutup, konteks sinyal, hasil trade
+PAPER yang sudah ditutup, fingerprint versi strategi, ringkasan pembelajaran,
+dan hasil validasi kandidat. Insight per konteks pasar baru ditandai
+`needs_validation` setelah minimal 10 pengalaman tertutup. Kandidat strategi
+tidak pernah aktif otomatis; perubahan parameter memerlukan validasi out-of-
+sample / walk-forward dan review. Detail: [docs/learning-memory.md](docs/learning-memory.md).
 
 Endpoint baru: `GET /api/briefing` (situasi, bukti, keputusan, keyakinan),
 `GET /api/health` (umur tick, error beruntun, disk, heartbeat),
@@ -554,9 +580,9 @@ simpan token di environment/secret manager, bukan di kode.
 pada Python 3.11 dan 3.12. Lihat hasil CI yang ditautkan pada Pull Request
 pengembangan. Status ini tidak membuktikan kesiapan produksi atau validasi LIVE.
 
-**Integrasi LIVE:** kode adapter lama tetap berada di repository untuk menjaga
-riwayat dan kompatibilitas arsitektur, tetapi statusnya restricted / not validated.
-Tidak ada aktivasi, koneksi akun, atau transaksi nyata dalam workflow ini.
+**Integrasi LIVE:** dinonaktifkan di level kode. `execution.build_broker()` dan
+konstruktor legacy `live.LiveBroker` sama-sama fail-closed. Pengujian memastikan
+bahkan kredensial dummy dan objek exchange tiruan tidak memicu koneksi atau order.
 
 **Batasan lain:** kanal alert eksternal belum tersedia; berita dan on-chain masih
 bergantung pada provider/data yang diberikan. Jika sumber tidak tersedia, hasil

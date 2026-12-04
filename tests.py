@@ -598,7 +598,7 @@ class TestDashboardContract(TempProject):
             async def execute_action(self, action):
                 return {"action": action}
 
-        with TestClient(create_app(StubEngine(), Hub())) as client:
+        with TestClient(create_app(StubEngine(), Hub()), client=("127.0.0.1", 50010)) as client:
             page = client.get("/")
             self.assertEqual(page.status_code, 200)
             token = page.text.split('name="aegis-csrf" content="', 1)[1].split('"', 1)[0]

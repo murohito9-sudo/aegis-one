@@ -161,6 +161,71 @@ class PaperBroker:
         self._orders: dict[str, Order] = {}
         self._seen_signal_ids: set[str] = set()
         self._last_price: float | None = None
+        self.recovered_open_orders = 0
+        self.recovered_partial_orders = 0
+        self._restore_durable_orders()
+
+    def _restore_durable_orders(self) -> None:
+        """Rehydrate order identities and cancel anything left pending by a crash.
+
+        Position state is not reconstructed here. The engine enters SAFE when
+        persisted exposure remains open, so restored orders are never replayed
+        against a new market tick.
+        """
+        try:
+            rows = self.audit.all_orders()
+            for row in rows:
+                meta = row.get("meta")
+                if not isinstance(meta, dict):
+                    meta = {}
+                order = Order(
+                    symbol=str(row.get("symbol") or ""),
+                    side=OrderSide(str(row["side"])),
+                    type=OrderType(str(row["type"])),
+                    qty=float(row.get("qty") or 0.0),
+                    price=float(row["price"]) if row.get("price") is not None else None,
+                    stop_price=float(row["stop_price"]) if row.get("stop_price") is not None else None,
+                    client_id=str(row["client_id"]),
+                    status=OrderStatus(str(row.get("status") or "NEW")),
+                    filled=float(row.get("filled") or 0.0),
+                    avg_price=float(row["avg_price"]) if row.get("avg_price") is not None else None,
+                    fee=float(row.get("fee") or 0.0),
+                    slippage_bps=float(row.get("slippage_bps") or 0.0),
+                    ts=float(row.get("ts") or time.time()),
+                    updated_at=float(row.get("updated_at") or time.time()),
+                    signal_id=str(row["signal_id"]) if row.get("signal_id") else None,
+                    exchange_id=str(row["exchange_id"]) if row.get("exchange_id") else None,
+                    meta=meta,
+                )
+                if order.client_id in self._orders:
+                    raise RuntimeError(f"client_id duplikat pada database audit: {order.client_id}")
+                self._orders[order.client_id] = order
+                if order.signal_id:
+                    self._seen_signal_ids.add(order.signal_id)
+
+                if order.is_open:
+                    was_partial = order.filled > 0.0
+                    order.status = OrderStatus.CANCELED
+                    order.updated_at = time.time()
+                    self.audit.log_order(order.as_dict())
+                    self.recovered_open_orders += 1
+                    if was_partial:
+                        self.recovered_partial_orders += 1
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "riwayat order PAPER tidak dapat dipulihkan dengan aman; startup ditolak"
+            ) from exc
+
+        if self.recovered_open_orders:
+            self.audit.log_event(
+                "warning",
+                "paper_restart_orders_canceled",
+                "order tertinggal dari proses sebelumnya dibatalkan agar tidak diisi ulang",
+                {
+                    "count": self.recovered_open_orders,
+                    "partial_fills": self.recovered_partial_orders,
+                },
+            )
 
     # -- query ---------------------------------------------------------- #
     def balance(self) -> float:
@@ -174,6 +239,8 @@ class PaperBroker:
 
     # -- validasi ------------------------------------------------------- #
     def _validate(self, order: Order) -> None:
+        if order.client_id in self._orders:
+            raise OrderRejected(f"client_id order sudah pernah digunakan: {order.client_id}")
         if order.qty <= 0:
             raise OrderRejected("qty harus > 0")
         if order.qty < self.cfg.min_qty:
@@ -331,18 +398,15 @@ class PaperBroker:
 
 
 def build_broker(settings: Settings, audit: AuditLog) -> Broker:
-    """Pabrik broker. Fail closed: tanpa pagar lengkap, live ditolak.
+    """Bangun broker PAPER saja.
 
-    Live hanya dibangun bila ``AEGIS_LIVE_MODE=true`` **dan** seluruh pagar di
-    ``live.LiveBroker._check_gates`` terpenuhi (frasa persetujuan, kredensial,
-    daftar putih simbol, batas notional). Kalau salah satu gagal, start ditolak
-    sebelum ada satu pun request ke exchange.
+    LIVE sengaja dinonaktifkan pada level pabrik broker. Flag konfigurasi,
+    kredensial, dry-run, allowlist, atau adapter yang diinjeksi tidak dapat
+    membuka jalur eksekusi nyata. Penolakan terjadi sebelum koneksi jaringan.
     """
     if settings.live_mode:
-        from live import LiveBroker, LiveRefused  # impor lokal: hindari siklus
-
-        try:
-            return LiveBroker(settings, audit)
-        except LiveRefused as exc:
-            raise LiveBrokerUnavailable(f"live ditolak: {exc}") from exc
+        raise LiveBrokerUnavailable(
+            "LIVE dinonaktifkan secara permanen pada build ini; "
+            "gunakan PAPER untuk seluruh pengujian."
+        )
     return PaperBroker(settings, audit, initial_balance=settings.initial_equity)

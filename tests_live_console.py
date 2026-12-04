@@ -27,14 +27,18 @@ class LiveConsoleTests(unittest.TestCase):
         async def engine_state():
             return {"mode":"PAPER","connected":True,"symbol":"BTC/USDT"}
 
+        def engine_history():
+            return {"orders": [], "trades": [], "signals": []}
+
         self.engine = SimpleNamespace(
             settings=self.settings,
             broker=self.broker,
             mode=SimpleNamespace(value="PAPER"),
             state=engine_state,
+            history=engine_history,
         )
         self.hub = Hub()
-        self.client = TestClient(create_app(self.engine, self.hub))
+        self.client = TestClient(create_app(self.engine, self.hub), client=("127.0.0.1", 50000))
         self.page = self.client.get("/live")
         self.assertEqual(self.page.status_code, 200)
         match = re.search(r'<meta name="aegis-csrf" content="([^"]+)"', self.page.text)
@@ -93,11 +97,25 @@ class LiveConsoleTests(unittest.TestCase):
         data = response.json()
         self.assertEqual(data["execution_state"], "LOCKED")
         self.assertFalse(data["execution_enabled"])
-        self.assertTrue(data["adapter_connected"])
-        self.assertEqual(data["orders_sent"], 2)
-        self.assertEqual(data["orders_rejected"], 1)
+        self.assertFalse(data["adapter_connected"])
+        self.assertEqual(data["orders_sent"], 0)
+        self.assertEqual(data["orders_rejected"], 0)
         self.assertNotIn(secret, response.text)
         self.assertNotIn("last_error", data)
+
+    def test_all_api_routes_share_the_rate_limit(self):
+        # /api/history did not previously use the shared limiter.
+        for _ in range(240):
+            response = self.client.get(
+                "/api/history",
+                headers={"X-AEGIS-CSRF": self.csrf},
+            )
+            self.assertEqual(response.status_code, 200)
+        limited = self.client.get(
+            "/api/history",
+            headers={"X-AEGIS-CSRF": self.csrf},
+        )
+        self.assertEqual(limited.status_code, 429)
 
     def test_status_reports_only_allowlisted_operational_fields(self):
         response = self.client.get(
@@ -105,8 +123,8 @@ class LiveConsoleTests(unittest.TestCase):
             headers={"X-AEGIS-CSRF": self.csrf},
         )
         data = response.json()
-        self.assertEqual(data["allowlisted_symbols"], ["BTC/USDT"])
-        self.assertEqual(data["max_order_notional"], 100.0)
+        self.assertEqual(data["allowlisted_symbols"], [])
+        self.assertIsNone(data["max_order_notional"])
         self.assertFalse(data["market_orders_allowed"])
         self.assertNotIn("api_key", data)
         self.assertNotIn("api_secret", data)

@@ -19,6 +19,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+from dataclasses import asdict
+import os
 import signal
 import sys
 import time
@@ -49,7 +51,7 @@ from analytics import build_report, to_csv, to_markdown
 from brain import BriefingInput, compose as compose_briefing
 from jarvis_core import ProviderStatus, compose as compose_jarvis_intelligence
 from evaluation import EvaluationEngine
-from monitor import Scheduler, backup, check_health, write_heartbeat
+from monitor import FeedMonitor, Scheduler, backup, check_health, write_heartbeat
 from portfolio import Holding, Portfolio
 from indicators import add_indicators
 from logger import Alerts, AuditLog
@@ -69,6 +71,15 @@ class Engine:
             raise RuntimeError("AEGIS LIVE dinonaktifkan sementara pada V3 sampai gerbang keselamatan selesai diuji. Gunakan PAPER.")
         self.settings = settings
         self.audit = AuditLog(settings.db_path, settings.jsonl_path)
+        self.strategy_version = self.audit.register_strategy_version(
+            {
+                "strategy": asdict(settings.strategy),
+                "risk": asdict(settings.risk),
+                "execution": asdict(settings.execution),
+            },
+            status="active",
+            notes="Runtime configuration fingerprint. Learning memory never changes this automatically.",
+        )
         self.alerts = Alerts(self.audit)
         self.alerts.subscribe(self.alerts.to_stdout)
         self.risk = RiskManager(
@@ -82,8 +93,41 @@ class Engine:
         self.feed: Feed = feed or build_feed(settings)
         self.gate = DataQualityGate(settings)
         self.hub = Hub()
+        self.feed_monitor = FeedMonitor(
+            max_failures=MAX_CONSECUTIVE_ERRORS,
+            stale_after_s=max(120.0, settings.loop_interval_s * 6),
+        )
+        self.recovery_state = self.audit.recovery_state()
+        self.recovery_state["cancelled_stale_orders"] = int(
+            getattr(self.broker, "recovered_open_orders", 0)
+        )
+        self.recovery_state["partial_orders"] = int(
+            getattr(self.broker, "recovered_partial_orders", 0)
+        )
+        self.recovery_required = bool(
+            self.recovery_state.get("recovery_required")
+            or self.recovery_state["open_positions"]
+            or self.recovery_state["partial_orders"]
+            or self.recovery_state.get("orphaned_entry_orders")
+            or self.recovery_state.get("account_rebuild_required")
+        )
+        if self.recovery_required:
+            self.audit.log_event(
+                "critical", "paper_recovery_required",
+                "state PAPER dari proses sebelumnya belum dapat direkonstruksi otomatis; entry dikunci dalam SAFE",
+                self.recovery_state,
+            )
 
-        self.mode: Mode = Mode.PAPER
+        self.mode: Mode = (
+            Mode.KILL if self._kill_switch_active()
+            else Mode.SAFE if self.recovery_required
+            else Mode.PAPER
+        )
+        if self.mode == Mode.KILL:
+            self.audit.log_event(
+                "critical", "kill_switch_restored",
+                "kill-switch flag ditemukan saat startup; engine tetap terkunci",
+            )
         self.running = True
         self.started_at = time.time()
         self.tick_count = 0
@@ -125,6 +169,45 @@ class Engine:
             "startup",
             f"AEGIS-1 aktif · {settings.symbol} {settings.timeframe} · mode {self.mode.value}",
         )
+
+    def _kill_switch_active(self) -> bool:
+        """Read the persistent kill flag; inability to verify means locked."""
+        try:
+            self.settings.kill_switch_file.stat()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            self.audit.log_event(
+                "critical", "kill_switch_check_failed",
+                f"kill-switch flag tidak dapat diperiksa ({type(exc).__name__}); fail-closed",
+            )
+            return True
+
+    def _persist_kill_switch(self) -> None:
+        """Persist KILL before cleanup; a partial file still keeps startup locked."""
+        path = self.settings.kill_switch_file
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w", encoding="utf-8") as handle:
+                handle.write(
+                    f"kill-switch aktif {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            # Stop first: even an audit-database failure must not keep the loop alive.
+            self.running = False
+            try:
+                self.audit.log_event(
+                    "critical", "kill_switch_persist_failed",
+                    f"kill-switch tidak dapat disimpan ({type(exc).__name__}); proses dihentikan",
+                )
+            except Exception:
+                pass
+            raise RuntimeError(
+                "KILL-SWITCH tidak dapat dipersistenkan; proses dihentikan dan perlu pemeriksaan operator."
+            ) from exc
 
     # ------------------------------------------------------------------ #
     # Mode
@@ -214,7 +297,13 @@ class Engine:
             heartbeat_path=self.heartbeat_path,
             max_tick_age_s=max(120.0, self.settings.loop_interval_s * 6),
         )
-        return report.as_dict()
+        result = report.as_dict()
+        result["feed"] = self.feed_monitor.as_dict()
+        result["recovery"] = {
+            **self.recovery_state,
+            "required": self.recovery_required,
+        }
+        return result
 
     def _evaluation(self) -> EvaluationEngine:
         engine = EvaluationEngine()
@@ -520,6 +609,8 @@ class Engine:
             },
             "markers": self.markers[-40:],
             "events": self.audit.recent_events(45),
+            "learning_memory": self.audit.learning_summary(),
+            "strategy_version": self.strategy_version,
             "last_price": snap.last_price if snap is not None else None,
             "last_closed_bar_ts": float(closed_candles["ts"].iloc[-1]) if len(closed_candles) else None,
             "last_tick_ts": self.last_tick_ts,
@@ -544,6 +635,15 @@ class Engine:
             return {"mode": self.mode.value}
 
         if action == "resume":
+            if self.recovery_required:
+                self.audit.log_action(
+                    "resume", "operator", "refused",
+                    "recovery state masih memuat posisi atau partial fill yang belum direkonstruksi",
+                )
+                raise RuntimeError(
+                    "PAPER tetap SAFE: ada exposure/partial fill dari proses sebelumnya. "
+                    "Periksa dan rekonsiliasi audit database serta backup sebelum melanjutkan."
+                )
             if self.mode == Mode.KILL:
                 self.audit.log_action("resume", "operator", "refused", "kill-switch aktif")
                 raise RuntimeError(
@@ -560,15 +660,10 @@ class Engine:
 
         if action == "kill":
             self.set_mode(Mode.KILL, "EMERGENCY KILL-SWITCH ditekan operator")
+            # Persist first: a restart or later cleanup error must not clear KILL.
+            self._persist_kill_switch()
             canceled = self._cancel_all_pending()
             closed = self._close_all("kill_switch")
-            try:
-                self.settings.kill_switch_file.parent.mkdir(parents=True, exist_ok=True)
-                self.settings.kill_switch_file.write_text(
-                    f"kill-switch aktif {time.strftime('%Y-%m-%d %H:%M:%S')}\n", encoding="utf-8"
-                )
-            except OSError:
-                pass
             self.audit.log_action(
                 "kill", "operator", "done", f"{len(canceled)} order dibatalkan, {len(closed)} posisi ditutup"
             )
@@ -628,7 +723,18 @@ class Engine:
     # Siklus
     # ------------------------------------------------------------------ #
     async def _tick(self) -> None:
-        snap = self.feed.snapshot(bars=max(self.settings.strategy.min_bars + 40, 400))
+        if self.mode == Mode.KILL:
+            return
+        if self._kill_switch_active():
+            self.set_mode(Mode.KILL, "file kill-switch ditemukan atau tidak dapat diperiksa")
+            return
+
+        try:
+            snap = self.feed.snapshot(bars=max(self.settings.strategy.min_bars + 40, 400))
+        except Exception as exc:
+            self.feed_monitor.record_failure(exc)
+            raise
+        self.feed_monitor.record_success(snap.source)
         self.risk.roll_day_if_needed(self._clock(snap))
         self.last_snapshot = snap
         self.last_tick_ts = time.time()
@@ -649,6 +755,21 @@ class Engine:
 
         # 3. Kelola posisi (hanya bila ada harga).
         closed_bars = snap.candles.iloc[:-1].reset_index(drop=True)
+        if not closed_bars.empty:
+            self._remember_market_observation(
+                snap,
+                closed_bars,
+                {
+                    "side": None,
+                    "score": None,
+                    "regime": "not_evaluated",
+                    "atr": None,
+                    "atr_pct_rank": None,
+                    "htf_trend": "unknown",
+                    "vetoes": [],
+                },
+                "MARKET_OBSERVED" if gate.passed else "DATA_GATE_BLOCKED",
+            )
         self._manage_positions(snap, closed_bars)
 
         # 4. Entry baru.
@@ -827,11 +948,38 @@ class Engine:
         if signal is None:
             return
         pos = self.risk.open_position(signal, fill.qty, fill.price, fill.fee)
+        # Persist the association before persisting the position row. If a
+        # crash lands between these writes, recovery sees an orphaned entry fill
+        # and keeps the engine SAFE instead of silently forgetting the exposure.
+        entry_order = next(
+            (order for order in self.broker.all_orders() if order.client_id == fill.client_id),
+            None,
+        )
+        if entry_order is not None:
+            entry_order.meta["position_id"] = pos.position_id
+            self.audit.log_order(entry_order.as_dict())
         self.audit.log_position_open(
             {
                 "position_id": pos.position_id, "symbol": pos.symbol, "side": pos.side,
                 "entry": pos.entry, "size": pos.size, "stop": pos.stop,
                 "take_profit": pos.take_profit, "opened_at": pos.opened_at,
+                "signal_id": signal.signal_id,
+                "strategy_version": self.strategy_version,
+                "entry_context": {
+                    "signal": signal.as_dict(),
+                    "strategy_version": self.strategy_version,
+                    "snapshot": {
+                        "ts": snap.ts,
+                        "bar_ts": snap.last_bar_ts,
+                        "source": snap.source,
+                        "last_price": snap.last_price,
+                        "spread_bps": snap.spread_bps,
+                    },
+                    "gate": {
+                        "passed": self.last_gate_passed,
+                        "summary": self.last_gate_summary,
+                    },
+                },
             }
         )
         # Kirim SL dan TP ke broker SEGERA setelah entry — bukan hanya dipantau bot.
@@ -896,7 +1044,11 @@ class Engine:
         else:
             reason = "stop_loss"
         trade = self.risk.close_position(pos, fill.price, fill.fee, reason)
-        self.audit.log_position_close(pos.position_id, fill.price, trade.pnl, trade.r_multiple, reason)
+        self.audit.log_position_close(
+            pos.position_id, fill.price, trade.pnl, trade.r_multiple, reason,
+            mae_r=trade.mae_r, mfe_r=trade.mfe_r, fees=trade.fees,
+            entry_fee=trade.entry_fee,
+        )
         self.markers.append({"ts": time.time(), "price": fill.price, "kind": "exit", "side": pos.side})
         self.alerts.send(
             "exit", f"{pos.side} {pos.symbol} {reason} @ {fill.price:.2f} PnL {trade.pnl:+.2f} "
@@ -905,6 +1057,47 @@ class Engine:
         )
         if trade.pnl < 0:
             self._apply_loss_cooldown()
+
+    # ------------------------------------------------------------------ #
+    # Long-term memory
+    # ------------------------------------------------------------------ #
+    def _remember_market_observation(
+        self,
+        snap: MarketSnapshot,
+        closed_bars: pd.DataFrame,
+        signal: Signal | dict[str, Any],
+        decision: str,
+    ) -> None:
+        if closed_bars.empty:
+            return
+        row = closed_bars.iloc[-1]
+        spread = snap.spread_bps
+        if pd.isna(spread) or spread in (float("inf"), float("-inf")):
+            spread = None
+        bar = {}
+        for key in ("ts", "open", "high", "low", "close", "volume"):
+            value = row.get(key)
+            if value is not None and pd.notna(value):
+                bar[key] = float(value)
+        signal_payload = signal.as_dict() if isinstance(signal, Signal) else signal
+        self.audit.record_market_observation(
+            symbol=snap.symbol,
+            timeframe=snap.timeframe,
+            bar_ts=float(row["ts"]),
+            source=snap.source,
+            close=float(row["close"]),
+            spread_bps=float(spread) if spread is not None else None,
+            gate_passed=self.last_gate_passed,
+            signal=signal_payload,
+            decision=decision,
+            strategy_version=self.strategy_version,
+            context={
+                "bar": bar,
+                "snapshot_ts": snap.ts,
+                "last_price": snap.last_price,
+                "gate_summary": self.last_gate_summary,
+            },
+        )
 
     # ------------------------------------------------------------------ #
     # Entry
@@ -920,8 +1113,8 @@ class Engine:
         if self.mode != Mode.PAPER:
             self.audit.log_event("info", "entry_skipped", f"mode {self.mode.value}: entry dihentikan")
             return
-        if self.settings.kill_switch_file.exists():
-            self.set_mode(Mode.KILL, "file kill-switch ditemukan")
+        if self._kill_switch_active():
+            self.set_mode(Mode.KILL, "file kill-switch ditemukan atau tidak dapat diperiksa")
             return
 
         clock = self._clock(snap)
@@ -948,8 +1141,10 @@ class Engine:
         )
         self.last_signal = signal
         self.audit.log_signal(signal.as_dict(), "EVALUATED")
+        self._remember_market_observation(snap, closed_bars, signal, "EVALUATED")
 
         if not signal.actionable:
+            self._remember_market_observation(snap, closed_bars, signal, "NO_TRADE")
             self.audit.log_event(
                 "info", "no_trade",
                 f"tidak ada entry: {'; '.join(signal.vetoes) or 'skor belum cukup'}",
@@ -975,6 +1170,7 @@ class Engine:
         )
         failed = [c for c in checks if not c.ok]
         if failed:
+            self._remember_market_observation(snap, closed_bars, signal, "BLOCKED")
             self.audit.log_signal(signal.as_dict(), "BLOCKED")
             self.audit.log_event(
                 "warning", "pretrade_blocked",
@@ -987,6 +1183,7 @@ class Engine:
             signal.entry, signal.stop, risk_multiplier=risk_mult
         )
         if not sizing.valid:
+            self._remember_market_observation(snap, closed_bars, signal, "BLOCKED_SIZING")
             self.audit.log_signal(signal.as_dict(), "BLOCKED")
             self.audit.log_event("warning", "sizing_invalid", sizing.detail)
             return
@@ -1027,11 +1224,13 @@ class Engine:
                 )
             )
         except OrderRejected as exc:
+            self._remember_market_observation(snap, closed_bars, signal, "REJECTED")
             self.audit.log_signal(signal.as_dict(), "REJECTED")
             self.audit.log_event("error", "order_rejected", f"order ditolak broker: {exc}")
             return
 
         self.risk.last_traded_bar_ts = bar_ts
+        self._remember_market_observation(snap, closed_bars, signal, "EXECUTED")
         self.audit.log_signal(signal.as_dict(), "EXECUTED")
         # Isi segera pada tick ini juga supaya SL/TP terpasang tanpa jeda.
         self._process_fills(self.broker.on_price(snap), snap)

@@ -31,6 +31,16 @@ jobs:
         run: python -m unittest -v tests_jarvis_core
       - name: LIVE console regression tests
         run: python -m unittest -v tests_live_console
+      - name: LIVE execution hard-lock regression tests
+        run: python -m unittest -v tests_live_lock
+      - name: Dashboard security regression tests
+        run: python -m unittest -v tests_dashboard_security
+      - name: Persistent emergency kill-switch regression tests
+        run: python -m unittest -v tests_kill_switch_security
+      - name: Reliability, backup, and recovery regression tests
+        run: python -m unittest -v tests_reliability
+      - name: Long-term learning memory regression tests
+        run: python -m unittest -v tests_learning_memory
       - name: Smoke test (offline, tanpa jaringan)
         run: python main.py --offline --ticks 12 --no-dashboard --interval 0
   ui-browser:
