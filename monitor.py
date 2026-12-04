@@ -280,6 +280,12 @@ def _snapshot_file(source: Path, destination: Path) -> None:
         dst = sqlite3.connect(destination, timeout=30.0)
         try:
             src.backup(dst, pages=256, sleep=0.05)
+            # Source DBs may use WAL. A portable backup snapshot must be
+            # self-contained and must not depend on sidecar -wal/-shm files.
+            dst.execute("PRAGMA synchronous=FULL")
+            journal_mode = dst.execute("PRAGMA journal_mode=DELETE").fetchone()
+            if not journal_mode or str(journal_mode[0]).lower() != "delete":
+                raise RuntimeError("snapshot SQLite tidak dapat dipindahkan ke journal_mode=DELETE")
             result = dst.execute("PRAGMA integrity_check").fetchone()
             if not result or result[0] != "ok":
                 raise RuntimeError(f"SQLite backup integrity_check gagal: {result}")
