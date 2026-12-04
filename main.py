@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import os
 import signal
 import sys
 import time
@@ -83,7 +84,12 @@ class Engine:
         self.gate = DataQualityGate(settings)
         self.hub = Hub()
 
-        self.mode: Mode = Mode.PAPER
+        self.mode: Mode = Mode.KILL if self._kill_switch_active() else Mode.PAPER
+        if self.mode == Mode.KILL:
+            self.audit.log_event(
+                "critical", "kill_switch_restored",
+                "kill-switch flag ditemukan saat startup; engine tetap terkunci",
+            )
         self.running = True
         self.started_at = time.time()
         self.tick_count = 0
@@ -125,6 +131,41 @@ class Engine:
             "startup",
             f"AEGIS-1 aktif · {settings.symbol} {settings.timeframe} · mode {self.mode.value}",
         )
+
+    def _kill_switch_active(self) -> bool:
+        """Read the persistent kill flag; inability to verify means locked."""
+        try:
+            self.settings.kill_switch_file.stat()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            self.audit.log_event(
+                "critical", "kill_switch_check_failed",
+                f"kill-switch flag tidak dapat diperiksa ({type(exc).__name__}); fail-closed",
+            )
+            return True
+
+    def _persist_kill_switch(self) -> None:
+        """Persist KILL before cleanup; a partial file still keeps startup locked."""
+        path = self.settings.kill_switch_file
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w", encoding="utf-8") as handle:
+                handle.write(
+                    f"kill-switch aktif {time.strftime('%Y-%m-%d %H:%M:%S')}\\n"
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            self.audit.log_event(
+                "critical", "kill_switch_persist_failed",
+                f"kill-switch tidak dapat disimpan ({type(exc).__name__}); proses dihentikan",
+            )
+            self.running = False
+            raise RuntimeError(
+                "KILL-SWITCH tidak dapat dipersistenkan; proses dihentikan dan perlu pemeriksaan operator."
+            ) from exc
 
     # ------------------------------------------------------------------ #
     # Mode
@@ -560,15 +601,10 @@ class Engine:
 
         if action == "kill":
             self.set_mode(Mode.KILL, "EMERGENCY KILL-SWITCH ditekan operator")
+            # Persist first: a restart or later cleanup error must not clear KILL.
+            self._persist_kill_switch()
             canceled = self._cancel_all_pending()
             closed = self._close_all("kill_switch")
-            try:
-                self.settings.kill_switch_file.parent.mkdir(parents=True, exist_ok=True)
-                self.settings.kill_switch_file.write_text(
-                    f"kill-switch aktif {time.strftime('%Y-%m-%d %H:%M:%S')}\n", encoding="utf-8"
-                )
-            except OSError:
-                pass
             self.audit.log_action(
                 "kill", "operator", "done", f"{len(canceled)} order dibatalkan, {len(closed)} posisi ditutup"
             )
@@ -628,6 +664,12 @@ class Engine:
     # Siklus
     # ------------------------------------------------------------------ #
     async def _tick(self) -> None:
+        if self.mode == Mode.KILL:
+            return
+        if self._kill_switch_active():
+            self.set_mode(Mode.KILL, "file kill-switch ditemukan atau tidak dapat diperiksa")
+            return
+
         snap = self.feed.snapshot(bars=max(self.settings.strategy.min_bars + 40, 400))
         self.risk.roll_day_if_needed(self._clock(snap))
         self.last_snapshot = snap
@@ -920,8 +962,8 @@ class Engine:
         if self.mode != Mode.PAPER:
             self.audit.log_event("info", "entry_skipped", f"mode {self.mode.value}: entry dihentikan")
             return
-        if self.settings.kill_switch_file.exists():
-            self.set_mode(Mode.KILL, "file kill-switch ditemukan")
+        if self._kill_switch_active():
+            self.set_mode(Mode.KILL, "file kill-switch ditemukan atau tidak dapat diperiksa")
             return
 
         clock = self._clock(snap)
