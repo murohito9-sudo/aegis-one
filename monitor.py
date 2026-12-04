@@ -87,6 +87,60 @@ class Scheduler:
         return [job.as_dict() for job in self.jobs.values()]
 
 
+
+@dataclass
+class FeedMonitor:
+    """Track public market-data availability without trusting stale snapshots."""
+
+    max_failures: int = 3
+    stale_after_s: float = 120.0
+    last_success_ts: float | None = None
+    last_failure_ts: float | None = None
+    source: str = "unavailable"
+    last_error_type: str | None = None
+    consecutive_failures: int = 0
+
+    def record_success(self, source: str, now: float | None = None) -> None:
+        self.last_success_ts = time.time() if now is None else float(now)
+        self.source = str(source)[:120]
+        self.last_error_type = None
+        self.consecutive_failures = 0
+
+    def record_failure(self, error: Exception, now: float | None = None) -> None:
+        self.last_failure_ts = time.time() if now is None else float(now)
+        self.last_error_type = type(error).__name__
+        self.consecutive_failures += 1
+
+    def as_dict(self, now: float | None = None) -> dict[str, Any]:
+        stamp = time.time() if now is None else float(now)
+        age = (
+            None if self.last_success_ts is None
+            else max(0.0, stamp - self.last_success_ts)
+        )
+        if self.consecutive_failures >= self.max_failures:
+            state = "DISCONNECTED"
+        elif age is not None and age > self.stale_after_s:
+            state = "STALE"
+        elif self.consecutive_failures:
+            state = "DEGRADED"
+        elif self.last_success_ts is not None:
+            state = "CONNECTED"
+        elif self.last_failure_ts is not None:
+            state = "DEGRADED"
+        else:
+            state = "STARTING"
+        return {
+            "state": state,
+            "source": self.source,
+            "last_success_ts": self.last_success_ts,
+            "last_failure_ts": self.last_failure_ts,
+            "age_s": None if age is None else round(age, 1),
+            "consecutive_failures": self.consecutive_failures,
+            "last_error_type": self.last_error_type,
+            "stale_after_s": self.stale_after_s,
+        }
+
+
 # --------------------------------------------------------------------------- #
 # Health & heartbeat
 # --------------------------------------------------------------------------- #
