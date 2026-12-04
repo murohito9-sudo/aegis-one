@@ -131,6 +131,59 @@ class ReliabilityTests(unittest.TestCase):
             with self.assertRaises(AuditStoreCorrupt):
                 AuditLog(broken)
 
+    def test_fully_filled_orphaned_entry_is_detected_as_recovery_required(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            settings = self.make_settings(root)
+            audit = AuditLog(settings.db_path, settings.jsonl_path)
+            audit.log_order({
+                "client_id": "orphan-entry",
+                "symbol": "BTC/USDT",
+                "side": "BUY",
+                "type": "MARKET",
+                "qty": 0.01,
+                "status": "FILLED",
+                "filled": 0.01,
+                "avg_price": 50000.0,
+                "meta": {"kind": "entry"},
+            })
+            audit.log_fill("orphan-entry", "BTC/USDT", 0.01, 50000.0, 0.1)
+            state = audit.recovery_state()
+            self.assertTrue(state["recovery_required"])
+            self.assertEqual(state["orphaned_entry_orders"][0]["client_id"], "orphan-entry")
+            audit._conn.close()
+
+            engine = Engine(settings)
+            self.addCleanup(engine.audit._conn.close)
+            self.assertEqual(engine.mode, Mode.SAFE)
+            self.assertTrue(engine.recovery_required)
+
+    def test_closed_trade_history_requires_account_rebuild_before_resume(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            settings = self.make_settings(root)
+            audit = AuditLog(settings.db_path, settings.jsonl_path)
+            audit.log_position_open({
+                "position_id": "closed-position",
+                "symbol": "BTC/USDT",
+                "side": "LONG",
+                "entry": 50000.0,
+                "size": 0.01,
+                "stop": 49000.0,
+                "take_profit": 52000.0,
+                "opened_at": 1_800_000_000.0,
+            })
+            audit.log_position_close("closed-position", 51000.0, 9.0, 1.0, "test-close")
+            state = audit.recovery_state()
+            self.assertEqual(state["position_history_count"], 1)
+            self.assertTrue(state["account_rebuild_required"])
+            audit._conn.close()
+
+            engine = Engine(settings)
+            self.addCleanup(engine.audit._conn.close)
+            self.assertEqual(engine.mode, Mode.SAFE)
+            self.assertTrue(engine.recovery_required)
+
     def test_feed_monitor_tracks_degraded_disconnected_and_stale_states(self):
         monitor = FeedMonitor(max_failures=2, stale_after_s=30)
         self.assertEqual(monitor.as_dict(now=100)["state"], "STARTING")
